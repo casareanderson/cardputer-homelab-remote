@@ -58,10 +58,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       - name: Install ESPHome (P4 build)
         run: python -m pip install esphome==2026.11.2
-      - name: Copy example config for compile check
+      - name: Copy example config and dummy key for compile check
         run: |
           cp watchdog/site_config.example.h watchdog/site_config.h
           cp watchdog/secrets.yaml.example watchdog/secrets.yaml
+          cp watchdog/bridge-key-placeholder.yaml watchdog/bridge-key.yaml
       - name: Build ESPHome watchdog firmware
         run: |
           mkdir -p dist/esphome

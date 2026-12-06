@@ -1,0 +1,4 @@
+# Placeholder key for ESPHome compilation checks only.
+# This file must NOT be committed — generate your own via the companion provisioning tool.
+# The key must be exactly 64 hex characters (32 bytes).
+0000000000000000000000000000000000000000000000000000000000000000
