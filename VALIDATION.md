@@ -1,7 +1,11 @@
 # Release validation
 
-Sanitised candidate prepared and built on 6 December 2026. This record does not
-clear the release gates or claim a physical-device test.
+Sanitised candidate published as public release v1.0.0-rc1 on 6 December 2026.
+
+**Public repo:** https://github.com/casareanderson/cardputer-homelab-remote  
+**Release:** https://github.com/casareanderson/cardputer-homelab-remote/releases/tag/v1.0.0-rc1
+
+This record documents engineering evidence gathered before publication. It does not claim a full hardware-verified deployment or complete live-device testing.
 
 ## Candidate evidence
 
