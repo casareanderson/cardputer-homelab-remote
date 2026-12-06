@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 casareanderson
+// SPDX-License-Identifier: MIT
+
 #include <M5Cardputer.h>
 #include <WiFi.h>
 #include <WiFiMulti.h>

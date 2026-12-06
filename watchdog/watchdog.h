@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 casareanderson
+// SPDX-License-Identifier: MIT
+
 // homelab-watchdog checker: runs in its own FreeRTOS task so slow/failed connects never block the ESPHome loop.
 // Each target is checked every ~60 s; 3 failures in a row = DOWN alert, first success after that = RECOVERED alert.
 // Alerts go straight to a Discord webhook (queued and retried if the internet is down); Kuma gets a push each cycle.

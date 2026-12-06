@@ -9,6 +9,8 @@ import sys
 import tarfile
 from pathlib import Path
 
+import verify_licences
+
 
 def sha256(path):
     with path.open("rb") as stream:
@@ -17,6 +19,7 @@ def sha256(path):
 
 def main():
     root = Path(__file__).resolve().parents[1]
+    verify_licences.verify(root)  # fail packaging if a notice file drifts
     build = root / ".pio/build/cardputer_wake"
     dest = root / "dist"
     dest.mkdir(exist_ok=True)
@@ -75,10 +78,16 @@ def main():
     }
     (dest / "flash-map.json").write_text(json.dumps(flash_map, indent=2) + "\n")
 
-    # Do not ship generated depfiles/databases containing the builder's paths.
+    # Do not ship generated depfiles/databases containing the builder's paths,
+    # nor Python caches or any provisioned secret that is gitignored.
     def archive_filter(info):
         name = Path(info.name).name
         if name.endswith(".d") or name.startswith(".sconsign") or name == "idedata.json":
+            return None
+        if name == "__pycache__" or name.endswith(".pyc"):
+            return None
+        if name in ("site_config.h", "secrets.yaml", "bridge-key.yaml", "wake.json") \
+                or name.endswith(".pem") or name.endswith(".vault"):
             return None
         return info
 
@@ -86,8 +95,25 @@ def main():
         archive.add(build, arcname="build", filter=archive_filter)
         archive.add(root / ".pio/libdeps/cardputer_wake", arcname="library-sources",
                     filter=archive_filter)
-        for name in ["platformio.ini", "requirements-build.lock", "THIRD_PARTY.md"]:
+        archive.add(root / "licenses", arcname="licenses", filter=archive_filter)
+        for name in ["LICENSE", "platformio.ini", "requirements-build.lock", "THIRD_PARTY.md"]:
             archive.add(root / name, arcname=name)
+        # Owner source and build documentation so the package is self-contained.
+        for name in ["src", "watchdog", "tools", "examples",
+                     "README.md", "SETUP.md", "SECURITY.md", "VALIDATION.md"]:
+            path = root / name
+            if path.exists():
+                archive.add(path, arcname=Path("app-source") / name, filter=archive_filter)
+        # Arduino core/library/variant sources actually used by this build
+        # (framework-arduinoespressif32 3.20016.0 / arduino-esp32 2.0.16).
+        # SDK executables and precompiled libraries are not redistributed.
+        framework = packages / "framework-arduinoespressif32"
+        for name in ["boards.txt", "package.json", "platform.txt",
+                     "cores", "libraries", "variants"]:
+            path = framework / name
+            if path.exists():
+                archive.add(path, arcname=Path("arduino-core-source") / name,
+                            filter=archive_filter)
 
     log = dest / "build.log"
     if log.exists():

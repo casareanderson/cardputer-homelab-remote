@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 casareanderson
+// SPDX-License-Identifier: MIT
+
 #pragma once
 #include "bridge_protocol.h"
 #include "site_config.h"

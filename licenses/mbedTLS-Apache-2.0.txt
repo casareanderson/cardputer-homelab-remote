@@ -1,0 +1,12 @@
+mbed TLS (Mbed-TLS/mbedtls)
+
+Upstream mbed TLS is dual-licensed under Apache-2.0 OR GPL-2.0-or-later.
+The Espressif IDF distribution used by the Arduino-ESP32 framework links the
+Apache-2.0-licensed mbedTLS libraries (libmbedtls.a, libmbedcrypto.a,
+libmbedx509.a). This project selects the Apache-2.0 option; the GPL-2.0
+option is not used and the build must not be switched to it.
+
+The Apache License, Version 2.0 terms are reproduced in
+ESP-IDF-Apache-2.0.txt in this directory.
+
+Upstream source: https://github.com/Mbed-TLS/mbedtls

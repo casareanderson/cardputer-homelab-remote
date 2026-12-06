@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 casareanderson
+// SPDX-License-Identifier: MIT
+
 #pragma once
 #include <cstdint>
 #include <cstring>

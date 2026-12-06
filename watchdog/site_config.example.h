@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 casareanderson
+// SPDX-License-Identifier: MIT
+
 #pragma once
 // Documentation addresses only. Copy to site_config.h and configure your LAN.
 // All clients share this fixed SSH destination; clients cannot choose a target.
