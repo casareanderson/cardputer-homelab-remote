@@ -13,6 +13,9 @@ clear the release gates or claim a physical-device test.
 - Static RAM: **68,848 bytes**. Application: **1,369,541 bytes**, 43.5% of its
   3,145,728-byte application partition.
 - Application SHA256: `ae7030b86851b46ec6860cd005287d6113133e1d3c598277dd9e13ba21a5a0ef`.
+- Recompiling the application translation unit and relinking after the source
+  commit produced the identical application SHA256. This verifies that rebuild;
+  it is not a claim of a second clean-room/toolchain installation test.
 - Watchdog/bridge sources and the configurable sample header compiled together
   against the cached **ESP-IDF 5.5.5 P4 SDK**. This is a
   translation-unit compile check, not a full ESPHome build or deployable firmware.

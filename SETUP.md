@@ -8,12 +8,27 @@ must provide an existing route to the configured endpoint: for example a VPN on
 your travel router. WireGuard needs a reachable endpoint or an outbound overlay;
 it does not bypass CGNAT by itself. No public router rule is configured here.
 
-The optional host helper is `tools/wake_helper.py`. Configure its root-owned
-environment with `WAKE_TARGET_HOST`, `WAKE_TARGET_MAC`, `WAKE_BROADCAST` and
-`WAKE_GATEWAY`. Its sample defaults are unreachable documentation addresses.
-Restrict the handheld's helper SSH key to this script's `--manual` entry point
-and disable forwarding/PTY. It accepts only `SSH_ORIGINAL_COMMAND=wake-homelab`.
-The separate interactive server SSH login still checks the actual server pin.
+The retained backup helper is `tools/wake_helper.py`. This vault format requires
+a helper host, username, trusted pin and dedicated SSH key at provisioning time,
+including when the watchdog is the primary route. Configure a real backup helper
+rather than inventing a host pin. At runtime the watchdog does not need that
+helper to be online.
+
+Install the helper script and `examples/helper-command.sh` in root-owned paths
+matching the wrapper. Copy `examples/helper.env.example` to
+`/etc/cardputer-wake.env`, replace its documentation addresses/MAC and make it
+root-owned and readable by the dedicated helper account. Give that account a
+valid shell but disable password/keyboard-interactive SSH login. Restrict its
+dedicated public key in `authorized_keys` with:
+
+```
+restrict,command="/usr/local/bin/cardputer-wake-command" ssh-rsa YOUR-DEDICATED-PUBLIC-KEY
+```
+
+The root-owned wrapper sets fixed target values and invokes `--manual`. It
+accepts only `SSH_ORIGINAL_COMMAND=wake-homelab`; forwarding and PTY are disabled
+by `restrict`. The separate interactive server SSH login still checks the actual
+server pin. Do not give the handheld an unrestricted administrator SSH key.
 
 ## Prepare the watchdog
 
@@ -37,12 +52,15 @@ channel. The helper private key is supplied to the sealing tool, not committed.
 
 ```sh
 python tools/prepare_watchdog_bridge.py wake.json --watchdog-dir watchdog --host YOUR-LAN-BRIDGE --away-host YOUR-ROUTED-BRIDGE
-python tools/seal_config.py --help
+ssh-keygen -t rsa -b 3072 -m PEM -N '' -f wake_key.pem
+python tools/seal_config.py wake.json --key wake_key.pem --output wake.vault
 ```
 
 The first command creates a random shared key privately and refuses a mismatch
-with an existing key. Follow the sealing tool's help to produce `wake.vault`
-using a strong passphrase read interactively. Put only the encrypted vault on
+with an existing key. Install the generated `.pub` key on the helper using the
+restrictions above. The PEM file is a temporary plaintext dedicated key; the
+sealing command encrypts it with the Wi-Fi/route configuration using a strong
+passphrase read interactively. Put only the encrypted vault on
 a FAT32 SD card for first setup. Remove plaintext provisioning files and keys
 after successful import; verify the SD contents yourself. Back up the encrypted
 vault with `K` and store the passphrase separately.

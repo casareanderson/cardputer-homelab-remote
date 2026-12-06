@@ -1,7 +1,7 @@
 # Cardputer Homelab Remote
 
 A pocket wake/wait/SSH terminal for the M5Stack Cardputer ADV, with an
-independent wired ESP32-P4 watchdog and a retained host-helper route.
+independent wired ESP32-P4 watchdog and a retained host-helper backup route.
 
 Unlock the passphrase vault at startup, connect through home Wi-Fi, a travel
 router or a hotspot, and wake a fixed server before opening SSH. The bridge
@@ -38,6 +38,10 @@ g++ -std=c++14 -g -fsanitize=address,undefined tools/test_bridge_protocol.cpp -l
 See [SETUP.md](SETUP.md) for encrypted provisioning, both network routes and
 updates. See [SECURITY.md](SECURITY.md) for the security boundary and recovery.
 Upstream dependency obligations are tracked in [THIRD_PARTY.md](THIRD_PARTY.md).
+
+The current vault format requires helper SSH credentials as a provisioned backup
+even when the watchdog is selected. The watchdog wake/relay path works without
+the helper being online; helper-free provisioning is not implemented here.
 
 ## Keys
 
