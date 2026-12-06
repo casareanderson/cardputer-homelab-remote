@@ -1,0 +1,22 @@
+{
+  "wifi_ssid": "YOUR-TRAVEL-ROUTER-WIFI",
+  "wifi_password": "YOUR-WIFI-PASSWORD",
+  "ssh_host": "helper.example.net",
+  "ssh_port": 22,
+  "ssh_user": "wake-helper",
+  "host_fingerprint": "SHA256:REPLACE-WITH-TRUSTED-HELPER-HOST-FINGERPRINT",
+  "home_wifi_ssid": "",
+  "home_wifi_password": "",
+  "hotspot_wifi_ssid": "",
+  "hotspot_wifi_password": "",
+  "home_ssh_host": "192.0.2.10",
+  "terminal_host": "192.0.2.20",
+  "terminal_away_host": "server.example.net",
+  "terminal_port": 22,
+  "terminal_user": "",
+  "terminal_fingerprint": "SHA256:REPLACE-WITH-TRUSTED-SERVER-HOST-FINGERPRINT",
+  "watchdog_bridge_enabled": false,
+  "watchdog_bridge_host": "192.0.2.32",
+  "watchdog_bridge_away_host": "bridge.example.net",
+  "watchdog_bridge_port": 2222
+}

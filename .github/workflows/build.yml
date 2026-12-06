@@ -1,0 +1,50 @@
+name: Build and test
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: requirements-build.lock
+      - run: python -m pip install -r requirements-build.lock
+      - run: python -m unittest discover -s tools -p 'test_*.py'
+      - name: Native protocol and terminal sanitizers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends g++ libmbedtls-dev
+          g++ -std=c++14 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer tools/test_terminal.cpp -o /tmp/test-terminal
+          /tmp/test-terminal
+          g++ -std=c++14 -O1 -g -fsanitize=address,undefined tools/test_bridge_protocol.cpp -lmbedcrypto -o /tmp/test-bridge
+          /tmp/test-bridge
+  firmware:
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: requirements-build.lock
+      - run: python -m pip install -r requirements-build.lock
+      - name: Build unprovisioned application
+        run: |
+          mkdir -p dist
+          set -o pipefail
+          pio run -e cardputer_wake 2>&1 | tee dist/build.log
+      - name: Collect application and relinking materials
+        run: python tools/package_release.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cardputer-wake-unprovisioned
+          if-no-files-found: error
+          path: dist/

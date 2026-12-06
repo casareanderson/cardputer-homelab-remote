@@ -1,0 +1,12 @@
+.pio/
+__pycache__/
+*.pyc
+.venv/
+dist/
+*.vault
+*.pem
+/wake.json
+/watchdog/site_config.h
+/watchdog/bridge-key.yaml
+/watchdog/secrets.yaml
+/watchdog/.esphome/
