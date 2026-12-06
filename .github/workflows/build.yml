@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd422b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
           cache: pip
@@ -27,12 +27,12 @@ jobs:
           /tmp/test-terminal
           g++ -std=c++14 -O1 -g -fsanitize=address,undefined tools/test_bridge_protocol.cpp -lmbedcrypto -o /tmp/test-bridge
           /tmp/test-bridge
-  firmware:
+  firmware-cardputer:
     needs: test
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd422b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
           cache: pip
@@ -50,3 +50,29 @@ jobs:
           name: cardputer-wake-unprovisioned
           if-no-files-found: error
           path: dist/
+  firmware-watchdog:
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd422b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: requirements-build.lock
+      - name: Install ESPHome (P4 build)
+        run: python -m pip install esphome==2026.11.2
+      - name: Copy example config for compile check
+        run: |
+          cp watchdog/site_config.example.h watchdog/site_config.h
+          cp watchdog/secrets.yaml.example watchdog/secrets.yaml
+      - name: Build ESPHome watchdog firmware
+        run: |
+          mkdir -p dist/esphome
+          set -o pipefail
+          esphome compile watchdog/homelab-watchdog.yaml 2>&1 | tee dist/esphome/build.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: watchdog-compile-check
+          if-no-files-found: warn
+          path: dist/esphome/
