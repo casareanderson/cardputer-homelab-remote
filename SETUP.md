@@ -76,6 +76,16 @@ Release assets have deliberately different names:
   credential vault.** Packaging verifies that its NVS range (`0x9000`–`0xdfff`)
   contains erased bytes. You must provision again afterwards.
 
+The NVS partition holds the encrypted vault blob (44-byte CPVAULT1 header + plaintext
+payload + 16-byte GCM tag). ESP-IDF commits an NVS update by writing the new value
+before recycling the old one, so each commit writes roughly two blobs simultaneously —
+the reliable ceiling is therefore **below half the partition**. With a 20 KiB NVS
+partition (`0x9000/0x5000`), `maxPlaintext` is set to 7,168 bytes; total blob size is
+7,228 bytes. NVS shares storage with other namespaces, so available room shrinks further
+as keys are added. The current owner config payload (980 bytes) fits comfortably within
+this ceiling. Attempting to save a larger blob will fail-closed with "Storage write
+failed". Legacy CPVAULT1 format retains backward-compatible reading of smaller blobs.
+
 Check `SHA256SUMS` before flashing and verify the device is the supported
 ESP32-S3 board. Inspect `flash-map.json`; never guess offsets from a filename.
 With esptool's `write_flash` command, select **one** image/offset pair from that

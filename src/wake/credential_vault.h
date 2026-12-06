@@ -15,7 +15,7 @@
 // committed atomically by ESP-IDF. No eFuse or flash-encryption settings change.
 class CredentialVault {
 public:
-    static constexpr size_t headerSize = 44, tagSize = 16, maxPlaintext = 12288;
+    static constexpr size_t headerSize = 44, tagSize = 16, maxPlaintext = 7168;
     static constexpr uint32_t iterations = 120000;
     bool unlocked = false;
     ~CredentialVault() { lock(); }

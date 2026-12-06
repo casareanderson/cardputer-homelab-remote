@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 MAGIC = b"CPVAULT1"
 ITERATIONS = 120_000
-MAX_PLAINTEXT = 12_288
+MAX_PLAINTEXT = 7_168
 HEADER = struct.Struct("<8s16s12sII")
 
 

@@ -865,18 +865,9 @@ void loop() {
         if (wifiEdit != WifiEdit::None) {
             size_t limit = wifiEdit == WifiEdit::Ssid ? 32 : 63;
             for (char c : keys.word) {
-                if ((c == 'v' || c == 'V') && !watchdogProbeBusy.load()) {
-                    if (!vault.unlocked) status = "Encrypt storage before bridge setup";
-                    else if (!watchdogClient.configured) status = "Provision watchdog bridge key first";
-                    else {
-                        configDoc["watchdog_bridge_enabled"] = !watchdogSelected;
-                        if (vault.save(configDoc)) {
-                            watchdogSelected = !watchdogSelected;
-                            status = watchdogSelected ? "Watchdog wake/SSH bridge selected" : "Helper wake/direct SSH selected";
-                        } else { configDoc["watchdog_bridge_enabled"] = watchdogSelected; status = "Route save failed"; }
-                    }
-                    break;
-                }
+                // Note: v/V bridge-selection belongs in the main-menu branch below;
+                // handling it here would corrupt SSID/password input by swallowing
+                // 'v'/'V' characters instead of appending them.
                 if (c >= 32 && c <= 126 && wifiInput.length() < limit) wifiInput += c;
             }
             if (keys.del && !wifiInput.isEmpty()) wifiInput.remove(wifiInput.length() - 1);
@@ -956,6 +947,18 @@ void loop() {
                         terminalActiveHost = atHome() || backupRequested || watchdogSelected ? terminalHost : terminalAwayHost;
                         terminalInput = terminalUser;
                         terminalMode = TerminalMode::Username;
+                    }
+                    break;
+                }
+                if (!confirming && (c == 'v' || c == 'V') && !watchdogProbeBusy.load()) {
+                    if (!vault.unlocked) status = "Encrypt storage before bridge setup";
+                    else if (!watchdogClient.configured) status = "Provision watchdog bridge key first";
+                    else {
+                        configDoc["watchdog_bridge_enabled"] = !watchdogSelected;
+                        if (vault.save(configDoc)) {
+                            watchdogSelected = !watchdogSelected;
+                            status = watchdogSelected ? "Watchdog wake/SSH bridge selected" : "Helper wake/direct SSH selected";
+                        } else { configDoc["watchdog_bridge_enabled"] = watchdogSelected; status = "Route save failed"; }
                     }
                     break;
                 }
