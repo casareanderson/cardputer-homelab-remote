@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 casareanderson
 // SPDX-License-Identifier: MIT
 
-// homelab-watchdog checker: runs in its own FreeRTOS task so slow/failed connects never block the ESPHome loop.
-// Each target is checked every ~60 s; 3 failures in a row = DOWN alert, first success after that = RECOVERED alert.
-// Alerts go straight to a Discord webhook (queued and retried if the internet is down); Kuma gets a push each cycle.
+// Watchdog monitor: runs in its own FreeRTOS task so slow/failed connects never block the ESPHome loop.
+// Each configured LAN target is checked every ~60 s; 3 consecutive failures trigger a DOWN alert,
+// followed by a RECOVERED alert on the first successful check. Optional monitoring integrations
+// (Discord webhook, external status page push) can be enabled via YAML substitutions.
 #pragma once
 #include <string>
 #include <deque>
@@ -127,7 +128,7 @@ static void flush_queue() {
     xSemaphoreTake(QMUX, portMAX_DELAY);
     if (QUEUE.empty()) { xSemaphoreGive(QMUX); return; }
     std::string m = QUEUE.front(); xSemaphoreGive(QMUX);
-    std::string body = "{\"username\":\"homelab-watchdog\",\"content\":\"" + m + "\"}";
+    std::string body = "{\"username\":\"watchdog-monitor\",\"content\":\"" + m + "\"}";
     int code = http_req(WEBHOOK, body.c_str());
     if (code < 200 || code >= 300) { ESP_LOGW(TAG, "discord send failed (%d), will retry", code); return; }
     xSemaphoreTake(QMUX, portMAX_DELAY); QUEUE.pop_front(); QUEUED = QUEUE.size(); xSemaphoreGive(QMUX);
@@ -181,11 +182,11 @@ static void task(void *) {
         } else ESP_LOGW(TAG, "magic packet failed for %s", TARGETS[i].name);
       }
       DOWN_COUNT = down; CYCLES++;
-      if (!KUMA_PUSH.empty()) {   // mutual watch: Kuma alerts if these pushes stop
+      if (!KUMA_PUSH.empty()) {   // optional push notification to an external status service
         std::string u = KUMA_PUSH + (KUMA_PUSH.find('?') == std::string::npos ? "?" : "&") +
                         "status=up&msg=" + std::to_string(N - down) + "of" + std::to_string(N) + "up";
         int code = http_req(u, nullptr);
-        if (code != 200) ESP_LOGW(TAG, "kuma push failed (%d)", code);
+        if (code != 200) ESP_LOGW(TAG, "push notification failed (%d)", code);
       }
       if (!DEADMAN_URL.empty()) {   // off-site dead-man switch: alerts #notifications if these stop
         int code = http_req(DEADMAN_URL, "{}", DEADMAN_TOKEN);

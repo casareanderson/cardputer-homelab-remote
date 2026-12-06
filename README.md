@@ -10,21 +10,33 @@ and checks the server fingerprint.
 
 ## Status
 
-This is a sanitised review candidate, not a published or hardware-verified
-release. Final build, security, licence and live-device evidence belongs in
-`VALIDATION.md` before a release is tagged. No private topology, credentials or
-credential-bearing firmware is included. Example addresses are documentation
-addresses and must be replaced.
+This project is released under the MIT license. Firmware binaries are available from
+the [Releases](https://github.com/casareanderson/cardputer-homelab-remote/releases)
+page with SHA-256 checksums and relinking materials (for LGPL compliance).
+
+Validation evidence — build reproducibility, native test passes, packaging verification —
+is tracked in [VALIDATION.md](VALIDATION.md). The watchdog firmware and live-device/hardware
+testing remain as outstanding gates; the code itself is parameterised for deployment on any
+compatible LAN topology. Example addresses in `examples/` use TEST-NET (192.0.2.x / RFC 5737)
+documentation ranges and must be replaced before real use.
 
 ## Build and test
 
-Use Python 3.13, PlatformIO 6.2.0 and the versions in `platformio.ini`.
+Use Python 3.13, PlatformIO 6.2.0+ and the framework versions in `platformio.ini`.
 
 ```sh
 python -m pip install -r requirements-build.lock
 python -m unittest discover -s tools -p 'test_*.py'
 pio run -e cardputer_wake
 ```
+
+### Reproducible builds
+
+Firmware binaries are available from releases; they are built against pinned
+PlatformIO/ESP-IDF toolchains. To reproduce them locally you must use the same
+toolchain versions listed under "Baseline evidence" in [VALIDATION.md](VALIDATION.md)
+and install `requirements-build.lock` first. The packaging script (`tools/package_release.py`)
+verifies SHA-256 checksums and produces release assets.
 
 Native tests require a C++ compiler and mbedTLS development headers:
 
