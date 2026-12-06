@@ -80,11 +80,23 @@ The NVS partition holds the encrypted vault blob (44-byte CPVAULT1 header + plai
 payload + 16-byte GCM tag). ESP-IDF commits an NVS update by writing the new value
 before recycling the old one, so each commit writes roughly two blobs simultaneously —
 the reliable ceiling is therefore **below half the partition**. With a 20 KiB NVS
-partition (`0x9000/0x5000`), `maxPlaintext` is set to 7,168 bytes; total blob size is
-7,228 bytes. NVS shares storage with other namespaces, so available room shrinks further
-as keys are added. The current owner config payload (980 bytes) fits comfortably within
-this ceiling. Attempting to save a larger blob will fail-closed with "Storage write
-failed". Legacy CPVAULT1 format retains backward-compatible reading of smaller blobs.
+partition (`0x9000/0x5000`) we enforce:
+
+- **Write ceiling — `maxPlaintext = 7 168` B.** Total blob 7 228 bytes (= 44+7 168+16).
+  New or updated configurations must stay below this limit. Saving a larger blob
+  fails-closed with "Storage write failed" / "Internal storage full/write failed".
+- **Read/legacy ceiling — `maxPlaintextLegacy = 12 288` B.** Total blob 12 348 bytes
+  (= 44+12 288+16). The whole blob fits inside the 20 KiB NVS partition as a single
+  write, so vaults sealed under the previous limit are still readable.
+
+NVS shares storage with other namespaces, so available room shrinks further as keys
+are added. The current owner config payload (980 bytes) fits comfortably within both
+ceilings. Legacy CPVAULT1 blobs with plaintext in (7 168, 12 288] remain decryptable
+but must be trimmed below 7 168 B before any on-device re-save; exceeding the write
+ceiling on save is fail-closed — no data loss occurs because the original blob stays
+intact until the new write succeeds. If a device already has an oversized vault that
+you need to recover, export it via the companion tool (`seal_config.py unseal`), reduce
+the JSON payload, then re-seal at ≤ 7 168 B.
 
 Check `SHA256SUMS` before flashing and verify the device is the supported
 ESP32-S3 board. Inspect `flash-map.json`; never guess offsets from a filename.

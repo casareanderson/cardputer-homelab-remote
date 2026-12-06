@@ -16,6 +16,10 @@
 class CredentialVault {
 public:
     static constexpr size_t headerSize = 44, tagSize = 16, maxPlaintext = 7168;
+    // Legacy/read ceiling: vaults sealed under the previous maxPlaintext=12288
+    // (blob ≤ 12348 B) remain readable because the whole blob fits the 20 KiB
+    // NVS partition (single write). Only the *write* path needs ~2× headroom.
+    static constexpr size_t maxPlaintextLegacy = 12288;
     static constexpr uint32_t iterations = 120000;
     bool unlocked = false;
     ~CredentialVault() { lock(); }
@@ -104,7 +108,7 @@ private:
         Preferences p;
         if (!p.begin("cp-vault", true)) return false;
         size_t size = p.getBytesLength("data");
-        if (size < headerSize + tagSize || size > headerSize + maxPlaintext + tagSize) { p.end(); return false; }
+        if (size < headerSize + tagSize || size > headerSize + maxPlaintextLegacy + tagSize) { p.end(); return false; }
         blob.resize(size);
         bool ok = p.getBytes("data", blob.data(), size) == size;
         p.end(); return ok;
@@ -113,7 +117,7 @@ private:
         if (blob.size() < headerSize + tagSize || memcmp(blob.data(), "CPVAULT1", 8) != 0 ||
             load32(blob.data() + 36) != iterations) return false;
         size_t size = load32(blob.data() + 40);
-        return size > 0 && size <= maxPlaintext && blob.size() == headerSize + size + tagSize;
+        return size > 0 && size <= maxPlaintextLegacy && blob.size() == headerSize + size + tagSize;
     }
     static bool derive(const String &passphrase, const uint8_t *saltValue, uint8_t *out) {
         mbedtls_md_context_t md; mbedtls_md_init(&md);

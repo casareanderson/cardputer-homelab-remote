@@ -22,6 +22,10 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 MAGIC = b"CPVAULT1"
 ITERATIONS = 120_000
 MAX_PLAINTEXT = 7_168
+# Read/legacy ceiling: vaults sealed under the previous maxPlaintext=12288
+# (blob ≤ HEADER.size + 12288 + 16) remain readable because the whole blob
+# fits the 20 KiB NVS partition. Only the *write* path needs ~2× headroom.
+MAX_PLAINTEXT_READ = 12_288
 HEADER = struct.Struct("<8s16s12sII")
 
 
@@ -127,10 +131,10 @@ def seal(config, passphrase):
 
 
 def unseal(blob, passphrase):
-    if len(blob) < HEADER.size + 16 or len(blob) > HEADER.size + MAX_PLAINTEXT + 16:
+    if len(blob) < HEADER.size + 16 or len(blob) > HEADER.size + MAX_PLAINTEXT_READ + 16:
         raise ValueError("Invalid vault size")
     magic, salt, nonce, rounds, size = HEADER.unpack_from(blob)
-    if magic != MAGIC or rounds != ITERATIONS or not 0 < size <= MAX_PLAINTEXT or len(blob) != HEADER.size + size + 16:
+    if magic != MAGIC or rounds != ITERATIONS or not 0 < size <= MAX_PLAINTEXT_READ or len(blob) != HEADER.size + size + 16:
         raise ValueError("Invalid vault header")
     key = hashlib.pbkdf2_hmac("sha256", passphrase.encode(), salt, rounds, 32)
     plain = AESGCM(key).decrypt(nonce, blob[HEADER.size:], blob[:HEADER.size])

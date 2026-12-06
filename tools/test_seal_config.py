@@ -1,7 +1,9 @@
 import base64
 import copy
+import hashlib
 import json
 from pathlib import Path
+import os
 import stat
 import tempfile
 import unittest
@@ -89,6 +91,40 @@ class VaultTests(unittest.TestCase):
                         text.replace("51820", "0"), text.replace("vpn.example.test", "[::1]")]:
             with self.subTest(text=altered), self.assertRaises(ValueError):
                 parse_wireguard(altered)
+
+    def test_legacy_blob_exceeds_write_ceiling(self):
+        """A vault with plaintext > MAX_PLAINTEXT (written under the old 12288 limit)
+        must still decrypt via unseal(). We construct such a blob directly since
+        seal() rejects oversized payloads through validate_config."""
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from seal_config import MAGIC, MAX_PLAINTEXT, MAX_PLAINTEXT_READ
+
+        password = "four random words for testing"
+        salt, nonce = os.urandom(16), os.urandom(12)
+        # Build a valid config whose serialized JSON exceeds MAX_PLAINTEXT (7168)
+        # but stays within MAX_PLAINTEXT_READ (12288). Padding added to
+        # wake_private_key so its encode()-length stays under the 8192-byte
+        # validate_config cap. pad=7700 yields ~7918 bytes total.
+        fp = base64.b64encode(bytes(range(32))).decode().rstrip("=")  # 32 bytes → 44 chars → 42 without ==
+        padded_key = ";" * 7700  # fits validate_config cap (≤8192)
+        legacy_config = {
+            "wifi_ssid": "home", "wifi_password": "private-wifi-password-home-ssid",
+            "ssh_host": "192.0.2.10", "ssh_user": "wake-helper",
+            "host_fingerprint": "SHA256:" + fp,
+            "wake_private_key": "private-" + padded_key,
+        }
+        plain = json.dumps(legacy_config, separators=(",", ":")).encode()
+        self.assertGreater(len(plain), MAX_PLAINTEXT)
+        self.assertLessEqual(len(plain), MAX_PLAINTEXT_READ)
+        header = HEADER.pack(MAGIC, salt, nonce, ITERATIONS, len(plain))
+        key = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, ITERATIONS, 32)
+        encrypted = AESGCM(key).encrypt(nonce, plain, header)
+        blob = header + encrypted
+        self.assertEqual(len(blob), HEADER.size + len(plain) + 16)
+        # Must not raise; legacy blob is readable despite exceeding write ceiling.
+        result = unseal(blob, password)
+        self.assertIsInstance(result, dict)
+        self.assertEqual(result["wifi_ssid"], legacy_config["wifi_ssid"])
 
 
 if __name__ == "__main__":
