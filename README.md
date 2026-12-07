@@ -14,11 +14,12 @@ This project is released under the MIT license. Firmware binaries are available 
 the [Releases](https://github.com/casareanderson/cardputer-homelab-remote/releases)
 page with SHA-256 checksums and relinking materials (for LGPL compliance).
 
-Validation evidence — build reproducibility, native test passes, packaging verification —
-is tracked in [VALIDATION.md](VALIDATION.md). The watchdog firmware and live-device/hardware
-testing remain as outstanding gates; the code itself is parameterised for deployment on any
-compatible LAN topology. Example addresses in `examples/` use TEST-NET (192.0.2.x / RFC 5737)
-documentation ranges and must be replaced before real use.
+Validation evidence — build reproducibility, native tests, packaging and live P4
+protocol checks — is tracked in [VALIDATION.md](VALIDATION.md). The watchdog was
+deployed and exercised on one private installation. Physical Cardputer testing
+and the away-route test remain outstanding; the code is parameterised for any
+compatible LAN topology. Example addresses in `examples/` use TEST-NET
+(192.0.2.x / RFC 5737) documentation ranges and must be replaced before real use.
 
 ## Build and test
 

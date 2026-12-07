@@ -5,7 +5,9 @@ Sanitised candidate published as public release v1.0.0-rc1 on 6 December 2026.
 **Public repo:** https://github.com/casareanderson/cardputer-homelab-remote  
 **Release:** https://github.com/casareanderson/cardputer-homelab-remote/releases/tag/v1.0.0-rc1
 
-This record documents engineering evidence gathered before publication. It does not claim a full hardware-verified deployment or complete live-device testing.
+This record combines the release-candidate build and review evidence with
+private P4 deployment checks performed on 6 December 2026. It does not claim a
+physical Cardputer test or a complete away-route test.
 
 ## Candidate evidence
 
@@ -38,17 +40,31 @@ This record documents engineering evidence gathered before publication. It does 
 The unchanged terminal/parser and bridge-protocol headers passed native
 ASan/UBSan tests on the private baseline on 6 December, including 100,000 hostile
 terminal bytes. Those headers' source hashes are recorded with the internal
-handoff. CI must run the public candidate's native tests as well.
+handoff. Public CI later passed Python tests, licence verification, native
+ASan/UBSan tests, and all three firmware jobs on main (run
+https://github.com/casareanderson/cardputer-homelab-remote/actions/runs/47665440347).
 
-## Outstanding release gates
+## Private watchdog deployment evidence
 
-- Independent review of this public candidate, including its parameterisation
-  and packaging changes; corrected security assessment; licence audit.
-- Full ESPHome build, safe live watchdog deployment, authenticated status/SSH,
-  monitor regression and a feasible away route: retain actual evidence or honest
-  limitations. The compile-check program must never be flashed as watchdog firmware.
-- Cardputer physical testing requires an attached device. Do not reboot the user's
+On 6 December 2026, the owner-authorised P4 OTA and non-disruptive LAN test
+passed on one private installation. The OTA upload exited successfully;
+authenticated status and safe wake responses were accepted; wrong-key and
+replayed requests were rejected; the valid protocol remained usable afterward;
+the relayed SSH connection matched the pinned server key and reached the test
+shell; watchdog monitoring cycles advanced while all targets remained up and
+no alerts were queued. The private evidence record's SHA-256 is
+`2860fcab2a3c754fc222eda92b7683fa063ea6a381a9207f58a00020049e184b`.
+Device identifiers, addresses and credentials are intentionally omitted.
+
+## Remaining hardware tests
+
+- Physical Cardputer UI, wake loop, startup vault and button-to-SSH workflow
+  remain untested; no Cardputer was attached during this work. Do not reboot a
   server merely to manufacture a wake test.
+- The away route (travel router/VPN or reviewed forward) was not operationally
+  tested. The optional WireGuard code remains unverified and is not the proven
+  away path.
+- Vault power-loss recovery and all live-network failure paths were not tested.
 - Licence audit: **addressed in this candidate.** `LICENSE` (MIT) covers the
   owner's code; `licenses/` and `THIRD_PARTY.md` carry the verbatim notices and
   full-file SHA-256 map for every redistributed component (M5Cardputer incl.
@@ -59,4 +75,7 @@ handoff. CI must run the public candidate's native tests as well.
   byte-for-byte and blocks packaging on drift; the relink archive now includes
   the Arduino core/`variants` source and the application source in addition to
   object files and library sources.
-- Verify the public repository, successful CI, tag, asset checksums and blog link.
+- Independent code, corrected security, network-exposure and licence reviews
+  completed before publication; no critical/high release blocker remained.
+- The public repository, CI, prerelease tag, all published asset checksums and
+  evidence-based blog link have been verified.

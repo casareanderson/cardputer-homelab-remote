@@ -17,7 +17,11 @@ would not solve that. No irreversible eFuse changes are made. Never publish a
 credential-bearing production binary. The handheld checks the end server's SSH
 host key even when the bridge carries the connection.
 
-The monitor and bridge run in separate tasks. Review still needs to verify
-resource ownership, half-close handling, cancellation, replay behaviour, vault
-power-loss handling and all live-network failure paths on the release candidate.
-No public Internet exposure or CGNAT traversal is implied by a successful LAN test.
+The monitor and bridge run in separate tasks. Independent code review and
+native sanitizer tests covered resource ownership, half-close handling,
+cancellation, replay behaviour and bounded parser/protocol input. A private LAN
+deployment also passed authenticated status/wake, invalid-key and replay tests,
+SSH relay host-key verification, and monitor-cycle read-back. This does not test
+vault power-loss recovery, every live-network failure path, or the physical
+Cardputer UI. Away routing remains unverified. No public Internet exposure or
+CGNAT traversal is implied by a successful LAN test.
