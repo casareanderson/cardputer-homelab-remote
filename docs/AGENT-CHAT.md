@@ -33,7 +33,8 @@ Run these as an administrator on the server LabLink's terminal connects to.
        X11Forwarding no
        PermitTunnel no
    ```
-   Check with `sudo sshd -t`, then reload sshd. Keep a second session open
+   If your sshd configuration has `AllowUsers` or `AllowGroups`, add the
+   account there too. Check with `sudo sshd -t`, then reload sshd. Keep a second session open
    while you test.
 4. **Let LabLink log in:**
    - with the passkey gate: allow the terminal certificate's principal for
@@ -69,9 +70,9 @@ AGENT_CHAT_ONLY="ollama claude"     # Ollama and Claude Code
 ```
 
 It also applies to your own entries in `~agent-chat/.agent-chat` (matched by
-the first word of the command). Make the env file owned by root and readable
-by the account (`chown root:agent-chat`, mode `640`) so the tools it runs can't
-change the list.
+the first word of the command). This tidies the menu; it is not a security
+boundary: anything the account runs could edit its own files. Keep the account
+unprivileged either way.
 
 ## Adding other tools
 Add lines to `~agent-chat/.agent-chat` as `Label=command args`, for example
