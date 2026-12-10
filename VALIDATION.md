@@ -28,8 +28,12 @@ and confirmed in the servers' SSH logs:
 - **Remove old keys** deleted the stored SSH keys from the vault.
 - **Open Launcher** returned to M5Launcher through the deep-sleep wake.
 - Installing from Launcher as **`LabLink.bin`** (the app listed as "LabLink").
+- **Agent Chat** (10 December): the device opened the tools menu over SSH and
+  chatted with Ollama on another machine. The server logged the login as an
+  `ED25519-CERT` with the gate's key ID. This test used a firmware build of the
+  same code made on the owner's computer, not the release asset itself.
 
-**Not yet tested on hardware:** **Agent Chat** and the jump route.
+**Not yet tested on hardware:** the jump route.
 
 Release build for this entry (10 December 2026, same virtualenv and toolchain as
 2026.12.10: Python 3.13.5, PlatformIO 6.2.0, Espressif32 6.7.0, Arduino-ESP32
