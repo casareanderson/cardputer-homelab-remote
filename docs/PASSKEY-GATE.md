@@ -5,6 +5,10 @@ network (the *gate*) signs short-lived OpenSSH certificates, and you approve
 each one on your phone with a passkey. A lost Cardputer stops working when its
 certificates end (at most 24 hours), or at once when it is switched off.
 
+A ready-made gate is [LabLink Gate](https://github.com/casareanderson/lablink-gate-public)
+(setup in its `docs/DEPLOY.md`, the device API in its `docs/GATE-API.md`). Any
+service that provides the API below works too.
+
 ## How it works
 1. After the PIN, the Cardputer makes a fresh Ed25519 key pair in RAM.
 2. It sends the public key to the gate (`POST /v1/requests`) and gets back a
