@@ -3,7 +3,6 @@
 
 #include <M5Cardputer.h>
 #include <WiFi.h>
-#include <WiFiMulti.h>
 #include <memory>
 #include <atomic>
 #include <SD.h>
@@ -16,23 +15,49 @@
 #include <freertos/queue.h>
 #include "terminal_screen.h"
 #include "credential_vault.h"
+#include "wifi_picker.h"
+#include <functional>
+#include <lwip/sockets.h>
 #include "backup_route.h"
 #include "watchdog_client.h"
 
 // Legacy SD import remains available until the user creates an internal vault.
 static CredentialVault vault;
 static JsonDocument configDoc;
-enum class VaultMode { Off, Unlock, NewPassphrase, ConfirmPassphrase };
+// Unlock: PIN.  Recovery: recovery code.  Legacy: v1 passphrase (internal).
+// Import: wake.vault from SD (v1 passphrase or v2 recovery code).
+// ShowRecovery -> NewPin -> ConfirmPin create or convert a vault.
+enum class VaultMode { Off, Unlock, Recovery, Legacy, Import, ShowRecovery, NewPin, ConfirmPin, CheckPin };
 static VaultMode vaultMode = VaultMode::Off;
-static String vaultInput, vaultNewPassphrase;
+static String vaultInput, vaultNewPin, recoveryCode;
+static bool vaultFromSdPlaintext = false;   // remove wake.json/key from SD once sealed
+// In-session changes from Settings > Security (vault already unlocked).
+static bool changingPin = false, rotatingRecovery = false;
 static uint32_t unlockAfter = 0;
 static unsigned int unlockFailures = 0;
 static bool sdAvailable = false;
 static std::vector<uint8_t> importVault;
 static String ssid, password, host, user, fingerprint, privateKey;
-static String homeSsid, homePassword, homeHost, activeHost;
-static String terminalHost = "", terminalAwayHost, terminalUser, terminalPin;
+// Wi-Fi SSID max is 32 bytes per IEEE 802.11.
+static constexpr size_t CARDPUTER_HOME_SSID_MAX = 33; // 32-byte SSID plus NUL
+static constexpr size_t MAX_PASS_LEN = 64;            // 63-byte password plus NUL
+struct HomeEntry { char ssid[CARDPUTER_HOME_SSID_MAX] = {}, password[MAX_PASS_LEN] = {}; };
+static constexpr int MAX_HOME_ENTRIES = 8;
+static HomeEntry homeEntries[MAX_HOME_ENTRIES];
+static int homeCount = 0;
+static bool legacyHome = true;   // set false once migrated to new format
+static String homeHost, activeHost;
+static String terminalHost, terminalAwayHost, terminalUser, terminalPin;
 static String terminalPassword, terminalActiveHost;
+// Optional dedicated key for the SSH terminal (vault: terminal_private_key).
+static String terminalKey;
+// SSH route for the terminal: "auto" (direct, else via the helper), "direct", "jump".
+static String terminalRoute = "auto", jumpUser = "cardputer-jump";
+// Display names: the machine that is woken / SSHed into, and the always-on
+// helper that sends the wake packet and relays the jump. Set in the config.
+static String serverName = "Server", helperName = "Helper";
+static constexpr const char *APP_NAME = "LabLink";
+static constexpr const char *APP_VERSION = "2026.12.09";
 static unsigned int terminalPort = 22;
 static uint8_t terminalFontSize = 1;
 static std::atomic<unsigned int> terminalDimensions{40u << 16 | 13u};
@@ -43,11 +68,44 @@ static String terminalInput;
 static QueueHandle_t terminalTx = nullptr, terminalRx = nullptr;
 static std::atomic<bool> terminalStop{false}, terminalConnected{false};
 struct TerminalOutput { char text[96]; uint8_t length; bool done; };
-static std::unique_ptr<WiFiMulti> networks;
+static WifiPicker picker;
 static bool editingHome = false;
-static uint8_t rotation = 1;
+// On this Cardputer ADV, M5GFX rotation 0 is the upright landscape view
+// (confirmed on hardware, 8 Dec 2026). R flips to rotation 2 (180 degrees).
+static uint8_t rotation = 0;
+// R flips the screen; the choice is kept in NVS so it survives reboots.
+static void loadRotation() {
+    Preferences p;
+    if (p.begin("wake_ui", true)) { uint8_t r = p.getUChar("rot", 0); p.end(); rotation = r == 2 ? 2 : 0; }
+}
+static void toggleRotation() {
+    rotation = rotation == 2 ? 0 : 2;
+    M5Cardputer.Display.setRotation(rotation);
+    Preferences p;
+    if (p.begin("wake_ui", false)) { p.putUChar("rot", rotation); p.end(); }
+    Serial.printf("display: rotation %d saved (%dx%d)\n", int(rotation),
+        int(M5Cardputer.Display.width()), int(M5Cardputer.Display.height()));
+}
 static unsigned int port = 22;
+// WiFi scan state for H menu.
+enum class ScanState { None, Scanning, ShowList } scanState = ScanState::None;
+static bool scanForHotspot = false;
+// (scanForHotspot: scan list opened from "Phone hotspot")
+static constexpr int MAX_SCAN = 10;  // rows that fit below the title, plus "type name"
+static String scanSsids[MAX_SCAN];   // strongest unique SSIDs (owned copies)
+static uint8_t scanBssid[MAX_SCAN][6];
+static int32_t scanChannel[MAX_SCAN], scanRssi[MAX_SCAN];
+// Picked from the scan, waiting for a password and/or the Home question.
+static uint8_t pendingBssid[6];
+static int32_t pendingChannel = 0;
+static bool joinAfterSave = false, askHomeAfterPassword = false;
+static String pendingPassword;
+static int netKind(const String &name);
+static int scanCount = 0, selectedIndex = -1;
 RTC_NOINIT_ATTR static uint32_t backupRequested;
+// Away VPN: bring WireGuard up automatically on networks that are neither Home
+// nor the travel router (which already has NetBird), e.g. a phone hotspot.
+static bool awayVpnAuto = true;
 RTC_NOINIT_ATTR static uint32_t backupMagic;
 static BackupRoute backupRoute;
 static String hotspotSsid, hotspotPassword;
@@ -56,16 +114,133 @@ static WatchdogClient watchdogClient;
 static bool watchdogSelected = false;
 static std::atomic<bool> watchdogProbeBusy{false};
 static String watchdogActiveHost;
+static bool homeNetworkRequested = false;
+static bool atHome();
+static bool vpnWanted() {
+    if (backupRequested) return true;
+    if (!awayVpnAuto || !BackupRoute::compiled() || !backupRoute.configured) return false;
+    if (WiFi.status() != WL_CONNECTED || atHome()) return false;
+    return ssid.isEmpty() || WiFi.SSID() != ssid;
+}
+static uint32_t lastAttempt = 0;   // last H-menu scan; 10 s apart unless forced
 
+// This M5Cardputer release reports the backspace key as `backspace`; `del` is
+// only set for Fn+backspace. Accept either wherever text is erased.
+static bool erasePressed(const Keyboard_Class::KeysState &keys) { return keys.del || keys.backspace; }
+
+// While Fn is held the library leaves keys.word empty, so Fn+letter chords
+// (Fn+Q, Fn+R, ...) are read from the physical key positions instead.
+static std::vector<char> pressedChars(const Keyboard_Class::KeysState &keys) {
+    if (!keys.fn) return keys.word;
+    std::vector<char> letters;
+    for (const auto &position : M5Cardputer.Keyboard.keyList()) {
+        char value = M5Cardputer.Keyboard.getKeyValue(position).value_first;
+        if (value >= 'a' && value <= 'z') letters.push_back(value);
+    }
+    return letters;
+}
+
+// Matches any saved Home Wi-Fi by exact SSID (case-sensitive).
 static bool atHome() {
-    return WiFi.status() == WL_CONNECTED && !homeSsid.isEmpty() && WiFi.SSID() == homeSsid;
+    if (WiFi.status() != WL_CONNECTED) return false;
+    String currentSsid = WiFi.SSID();
+    for (int i = 0; i < homeCount; ++i) {
+        if (homeEntries[i].ssid[0] && String(homeEntries[i].ssid) == currentSsid) return true;
+    }
+    return false;
+}
+
+// Return pointer to first active home entry, or nullptr.
+static const char *activeHomeSsid() {
+    for (int i = 0; i < homeCount; ++i)
+        if (homeEntries[i].ssid[0]) return homeEntries[i].ssid;
+    return nullptr;
+}
+static const char *activeHomePassword() {
+    for (int i = 0; i < homeCount; ++i)
+        if (homeEntries[i].ssid[0]) return homeEntries[i].password;
+    return "";
+}
+static bool isHomeSsid(const String &candidate) {
+    for (int i = 0; i < homeCount; ++i)
+        if (homeEntries[i].ssid[0] && candidate == homeEntries[i].ssid) return true;
+    return false;
+}
+
+// Migrate legacy home_wifi_ssid/password into the entries array.
+static void migrateLegacyHome(String legacySsid, String legacyPw) {
+    if (legacySsid.isEmpty()) return;
+    memset(homeEntries[0].ssid, 0, sizeof(homeEntries[0].ssid));
+    memset(homeEntries[0].password, 0, sizeof(homeEntries[0].password));
+    strncpy(homeEntries[0].ssid, legacySsid.c_str(), sizeof(homeEntries[0].ssid) - 1);
+    strncpy(homeEntries[0].password, legacyPw.c_str(), sizeof(homeEntries[0].password) - 1);
+    homeCount = 1; legacyHome = true;
+}
+
+// Load home_entries[] from JSON (new format).
+static void loadHomeEntries(JsonDocument &doc) {
+    memset(homeEntries, 0, sizeof(homeEntries));
+    homeCount = 0;
+    JsonArray arr = doc["home_entries"].as<JsonArray>();
+    int idx = 0;
+    for (JsonVariant v : arr) {
+        if (idx >= MAX_HOME_ENTRIES) break;
+        String ss = v["ssid"].as<String>();
+        String pw = v["password"].as<String>();
+        if (ss.isEmpty()) continue;
+        if (ss.length() > 32 || pw.length() > 63) continue;
+        memset(homeEntries[idx].ssid, 0, sizeof(homeEntries[idx].ssid));
+        memset(homeEntries[idx].password, 0, sizeof(homeEntries[idx].password));
+        strncpy(homeEntries[idx].ssid, ss.c_str(), sizeof(homeEntries[idx].ssid) - 1);
+        strncpy(homeEntries[idx].password, pw.c_str(), sizeof(homeEntries[idx].password) - 1);
+        ++idx;
+    }
+    homeCount = idx;
+    // Also accept a single legacy entry as fallback.
+    if (homeCount == 0) {
+        migrateLegacyHome(doc["home_wifi_ssid"] | "", doc["home_wifi_password"] | "");
+    } else {
+        legacyHome = false;
+    }
+}
+
+// Saved networks switched off (not auto-joined). Names only, kept in NVS.
+static std::vector<String> offNets;
+static bool offLoaded = false;
+static bool netOff(const String &name) {
+    if (!offLoaded) {
+        offLoaded = true;
+        Preferences p;
+        if (p.begin("wake_wifi", true)) {
+            String all = p.getString("off", "");
+            p.end();
+            int start = 0;
+            while (start < int(all.length())) {
+                int end = all.indexOf('\n', start); if (end < 0) end = all.length();
+                if (end > start) offNets.push_back(all.substring(start, end));
+                start = end + 1;
+            }
+        }
+    }
+    for (auto &n : offNets) if (n == name) return true;
+    return false;
+}
+static void setNetOff(const String &name, bool off) {
+    netOff(name);
+    offNets.erase(std::remove(offNets.begin(), offNets.end(), name), offNets.end());
+    if (off) offNets.push_back(name);
+    String all; for (auto &n : offNets) { all += n; all += '\n'; }
+    Preferences p; if (p.begin("wake_wifi", false)) { p.putString("off", all); p.end(); }
 }
 
 static void configureNetworks() {
-    networks.reset(new WiFiMulti());
-    if (!homeSsid.isEmpty()) networks->addAP(homeSsid.c_str(), homePassword.c_str());
-    if (!ssid.isEmpty()) networks->addAP(ssid.c_str(), password.c_str());
-    if (!hotspotSsid.isEmpty()) networks->addAP(hotspotSsid.c_str(), hotspotPassword.c_str());
+    picker.clear();
+    for (int i = 0; i < homeCount; ++i) if (!netOff(homeEntries[i].ssid)) picker.add(homeEntries[i].ssid, homeEntries[i].password, true);
+    if (!netOff(ssid)) picker.add(ssid.c_str(), password.c_str(), false);
+    if (!netOff(hotspotSsid)) picker.add(hotspotSsid.c_str(), hotspotPassword.c_str(), false);
+#if defined(CARDPUTER_DEBUG_WIFI_SSID) && defined(CARDPUTER_DEBUG_WIFI_PSWD)
+    picker.add(CARDPUTER_DEBUG_WIFI_SSID, CARDPUTER_DEBUG_WIFI_PSWD, true);
+#endif
 }
 static QueueHandle_t results;
 static bool ready = false, busy = false, confirming = false;
@@ -73,7 +248,7 @@ static bool connectAfterWake = false, waitingForSsh = false;
 static uint32_t waitStarted = 0, lastProbe = 0;
 static uint32_t confirmAt = 0;
 static String status = "Starting";
-enum class WifiEdit { None, Ssid, Password };
+enum class WifiEdit { None, Ssid, Password, AskHome };
 static WifiEdit wifiEdit = WifiEdit::None;
 static String wifiInput, nextSsid;
 struct Result { char message[96]; bool accepted; bool probe; };
@@ -92,6 +267,8 @@ static uint16_t terminalColor(uint8_t value) {
     return (r >> 3) << 11 | (g >> 2) << 5 | b >> 3;
 }
 
+static void drawHeader(const String &title);
+static void drawMenu();
 static void draw() {
     auto &d = M5Cardputer.Display;
     d.fillScreen(BLACK);
@@ -99,13 +276,37 @@ static void draw() {
     d.setFont(&fonts::Font0);
     if (vaultMode != VaultMode::Off) {
         d.setTextSize(1); d.setTextColor(WHITE);
-        d.println(vaultMode == VaultMode::Unlock ? "Unlock Cardputer" : "Encrypt internal storage");
-        d.println(vaultMode == VaultMode::ConfirmPassphrase ? "Repeat passphrase:" :
-            vaultMode == VaultMode::NewPassphrase ? "New passphrase (12+ characters):" : "Passphrase:");
-        String masked;
-        for (size_t i = 0; i < vaultInput.length(); ++i) masked += '*';
-        d.println(masked); d.println(status);
-        d.println(vaultMode == VaultMode::Unlock ? "ENTER: unlock" : "ENTER: next  Fn+Q: cancel");
+        if (vaultMode == VaultMode::ShowRecovery) {
+            String shown = CredentialVault::formatCode(recoveryCode);
+            d.qrcode(shown, 110, 2, 128, 3);
+            d.setTextColor(YELLOW); d.println("RECOVERY CODE"); d.setTextColor(WHITE);
+            for (int i = 0; i < 4; ++i) d.println(shown.substring(i * 10, i * 10 + 9));
+            d.println(); d.println("Scan or copy into"); d.println("password manager.");
+            d.println("Type last 4 chars:");
+            d.setTextColor(GREEN); d.println(vaultInput); d.setTextColor(WHITE);
+            d.println(status);
+            return;
+        }
+        const bool importV1 = vaultMode == VaultMode::Import && CredentialVault::isV1Blob(importVault);
+        d.setTextSize(2); d.setTextColor(GREEN);
+        d.println(vaultMode == VaultMode::Unlock ? "Enter PIN" : vaultMode == VaultMode::CheckPin ? "Current PIN" :
+            vaultMode == VaultMode::NewPin ? "New PIN" : vaultMode == VaultMode::ConfirmPin ? "Repeat PIN" :
+            vaultMode == VaultMode::Legacy || importV1 ? "Passphrase" : "Recovery code");
+        d.setTextSize(1); d.setTextColor(WHITE);
+        if (vaultMode == VaultMode::NewPin) d.println("8-12 digits; 10+ is much stronger");
+        if (vaultMode == VaultMode::Import) d.println("Import wake.vault from SD");
+        if (vaultMode == VaultMode::Legacy) d.println("Old vault; converted to PIN next");
+        d.println();
+        bool secret = vaultMode != VaultMode::Recovery && !(vaultMode == VaultMode::Import && !importV1);
+        String shown;
+        for (size_t i = 0; i < vaultInput.length(); ++i) shown += secret ? '*' : vaultInput[i];
+        d.setTextSize(2); d.println(shown); d.setTextSize(1);
+        d.println(); d.println(status);
+        if (vaultMode == VaultMode::Unlock) {
+            uint8_t fails = vault.failures();
+            if (fails) d.printf("%d tries left before PIN is erased\n", int(CredentialVault::maxPinFailures - fails));
+            d.println("ENTER: unlock  Fn+R: recovery code");
+        } else d.println(vaultFromSdPlaintext || changingPin ? "ENTER: next  Fn+Q: cancel" : "ENTER: next");
         return;
     }
     if (terminalMode != TerminalMode::Off) {
@@ -141,38 +342,53 @@ static void draw() {
         }
         return;
     }
-    d.setTextSize(2);
-    d.setTextColor(GREEN);
-    d.println("Wake homelab");
-    d.setTextSize(1);
-    d.setTextColor(WHITE);
-    if (wifiEdit != WifiEdit::None) {
-        d.println();
-        d.println(wifiEdit == WifiEdit::Ssid ? (editingHome ? "Home Wi-Fi name:" : editingHotspot ? "Hotspot Wi-Fi name:" : "Travel Wi-Fi name:") : "Wi-Fi password:");
-        String shown = wifiInput;
-        if (wifiEdit == WifiEdit::Password) {
-            shown = "";
-            for (size_t i = 0; i < wifiInput.length(); ++i) shown += '*';
+    if (scanState == ScanState::ShowList || wifiEdit != WifiEdit::None) {
+        drawHeader(scanState == ScanState::ShowList ? (scanForHotspot ? "Choose hotspot" : "Choose Wi-Fi") : "Wi-Fi setup");
+        d.setCursor(0, 18); d.setTextSize(1);
+    }
+    if (scanState == ScanState::ShowList) {
+        d.setTextColor(YELLOW);
+        d.println(" ;/. move  ENTER pick  H rescan  ` back");
+        d.setTextColor(WHITE);
+        if (scanCount <= 0) d.println(" No networks found; H rescans");
+        for (int i = 0; i <= scanCount && i <= MAX_SCAN; ++i) {
+            d.setTextColor(i == selectedIndex ? GREEN : i == scanCount ? CYAN : WHITE);
+            String row = (i == selectedIndex ? " > " : "   ") + (i == scanCount ? String("[Type network name]") : scanSsids[i]);
+            if (i < scanCount && netKind(scanSsids[i]) >= 0) row += " *";
+            int y = d.getCursorY();
+            d.println(row);
+            if (i < scanCount) {
+                String sig = String(scanRssi[i]);
+                d.setCursor(d.width() - 4 - d.textWidth(sig), y); d.print(sig);
+                d.setCursor(0, y + 8);
+            }
         }
-        d.println(shown);
-        d.println("ENTER: next/save   DEL: erase");
         return;
     }
-    d.println();
-    d.println(WiFi.status() == WL_CONNECTED ? (atHome() ? "Network: home Wi-Fi" :
-        WiFi.SSID() == hotspotSsid ? "Network: hotspot Wi-Fi" : "Network: travel Wi-Fi") : "Wi-Fi: searching saved networks");
-    d.println(atHome() && !homeHost.isEmpty() ? homeHost : host);
-    d.println(status);
-    if (ready && !busy) d.println(confirming ? "ENTER: confirm   Other: cancel" : "W: wake homelab");
-    if (ready && !busy && !confirming) d.println("A: wake, wait, then SSH");
-    if (ready && !busy) d.println("S: travel  H: home  N: hotspot Wi-Fi");
-    if (ready && !busy) d.println("T: SSH into " + terminalHost);
-    d.println(vault.unlocked ? "R: rotate  L: lock/restart" : "R: rotate screen");
-    if (!vault.unlocked && ready && !busy) d.println("E: encrypt storage");
-    if (vault.unlocked && ready && !busy) d.println("K: encrypted SD backup");
-    if (ready && !busy) d.println(watchdogSelected ? "V: watchdog bridge selected" : "V: select watchdog bridge");
-    if (BackupRoute::compiled() && ready && !busy) d.println(backupRequested ? "B: normal route/retry backup (reboot)" : "B: use backup VPN (reboot)");
-    d.println("Wake accepted does not mean booted.");
+    if (wifiEdit != WifiEdit::None) {
+        d.setTextColor(YELLOW);
+        if (wifiEdit == WifiEdit::AskHome) {
+            d.println("Is this your home network?");
+            d.setTextColor(CYAN); d.setTextSize(2); d.println(nextSsid); d.setTextSize(1);
+            d.setTextColor(WHITE); d.println();
+            d.println("Y  yes: home, no VPN needed");
+            d.println("N  no: away (hotspot, hotel...)");
+            d.println("   the away VPN can start");
+            d.println(); d.setTextColor(0x7BEF); d.println("` cancel");
+            return;
+        }
+        const char *kind = editingHome ? "Home" : editingHotspot ? "Phone hotspot" : "Travel router";
+        if (wifiEdit == WifiEdit::Ssid) d.printf("Step 1 of 2: %s Wi-Fi name\n", kind);
+        else {
+            d.printf("Step 2 of 2: password for\n");
+            d.setTextColor(CYAN); d.println(nextSsid); d.setTextColor(YELLOW);
+        }
+        // Shown in clear: a typo is the commonest reason a join fails.
+        d.setTextColor(WHITE); d.setTextSize(2); d.print(wifiInput); d.println('_'); d.setTextSize(1);
+        d.println(); d.println(wifiEdit == WifiEdit::Ssid ? "ENTER: next   DEL: erase   ` cancel" : "ENTER: save   DEL: erase   ` cancel");
+        return;
+    }
+    drawMenu();
 }
 
 static bool loadConfig() {
@@ -192,15 +408,23 @@ static bool loadConfig() {
     if (watchdogSelected && !watchdogClient.configured) { status = "Invalid watchdog bridge configuration"; return false; }
     ssid = doc["wifi_ssid"] | "";
     password = doc["wifi_password"] | "";
-    homeSsid = doc["home_wifi_ssid"] | "";
-    homePassword = doc["home_wifi_password"] | "";
     hotspotSsid = doc["hotspot_wifi_ssid"] | "";
     hotspotPassword = doc["hotspot_wifi_password"] | "";
+    loadHomeEntries(doc);
     backupRoute.load(doc["backup_wg"].as<JsonVariantConst>());
     homeHost = doc["home_ssh_host"] | "";
     terminalHost = doc["terminal_host"] | "";
     terminalAwayHost = doc["terminal_away_host"] | terminalHost;
     terminalUser = doc["terminal_user"] | "";
+    terminalKey = doc["terminal_private_key"] | "";
+    terminalRoute = doc["terminal_route"] | "auto";
+    if (terminalRoute != "direct" && terminalRoute != "jump") terminalRoute = "auto";
+    serverName = doc["server_name"] | "Server";
+    helperName = doc["helper_name"] | "Helper";
+    if (serverName.isEmpty()) serverName = "Server";
+    if (helperName.isEmpty()) helperName = "Helper";
+    jumpUser = doc["jump_user"] | "cardputer-jump";
+    awayVpnAuto = String(doc["away_vpn"] | "auto") != "off";
     terminalPin = doc["terminal_fingerprint"] | "";
     int configuredTerminalPort = doc["terminal_port"] | 22;
     if (terminalHost.isEmpty() || terminalAwayHost.isEmpty() ||
@@ -208,15 +432,33 @@ static bool loadConfig() {
         status = "Check terminal host / port"; return false;
     }
     terminalPort = configuredTerminalPort;
+    // Validate Wi-Fi entries: max-length (SSID ≤32, password ≤63), uniqueness across profiles.
+    // Travel and hotspot must differ from each other.
+    if (ssid.length() > 32 || password.length() > 63 ||
+        hotspotSsid.length() > 32 || hotspotPassword.length() > 63) {
+        status = "Check Wi-Fi name/password length"; return false;
+    }
+    for (int i = 0; i < homeCount; ++i) {
+        if (String(homeEntries[i].ssid).length() == 0 || String(homeEntries[i].ssid).length() > 32) {
+            status = "Check home Wi-Fi SSID (max 32 chars)"; return false;
+        }
+        if (String(homeEntries[i].password).length() > 63) {
+            status = "Check home Wi-Fi password (max 63 chars)"; return false;
+        }
+        const String entrySsid(homeEntries[i].ssid);
+        if ((!ssid.isEmpty() && entrySsid == ssid) || (!hotspotSsid.isEmpty() && entrySsid == hotspotSsid)) {
+            status = "Home, travel and hotspot names must differ"; return false;
+        }
+        for (int j = 0; j < i; ++j) if (entrySsid == String(homeEntries[j].ssid)) {
+            status = "Duplicate Home Wi-Fi name"; return false;
+        }
+    }
+    // Cross-profile uniqueness (case-sensitive): travel ≠ hotspot.
     host = doc["ssh_host"] | "";
     user = doc["ssh_user"] | "";
     fingerprint = doc["host_fingerprint"] | "";
     int configuredPort = doc["ssh_port"] | 22;
-    if (homeSsid.length() > 32 || homePassword.length() > 63 ||
-        hotspotSsid.length() > 32 || hotspotPassword.length() > 63 ||
-        (!hotspotSsid.isEmpty() && (hotspotSsid == ssid || hotspotSsid == homeSsid)) ||
-        (!homeSsid.isEmpty() && homeSsid == ssid) ||
-        ssid.length() > 32 || password.length() > 63 || host.isEmpty() || user.isEmpty() || configuredPort < 1 || configuredPort > 65535 ||
+    if (host.isEmpty() || user.isEmpty() || configuredPort < 1 || configuredPort > 65535 ||
         !fingerprint.startsWith("SHA256:") || fingerprint.length() != 50) {
         status = "Check Wi-Fi / SSH / SHA256 pin"; return false;
     }
@@ -229,57 +471,242 @@ static bool loadConfig() {
         doc["wake_private_key"] = privateKey;
     }
     if (privateKey.isEmpty() || privateKey.length() > 8192) { status = "Invalid wake key"; return false; }
+    if (!vault.unlocked && terminalKey.isEmpty()) {
+        File tkey = SD.open("/terminal_key.pem");
+        if (tkey && tkey.size() > 0 && tkey.size() <= 8192) { terminalKey = tkey.readString(); doc["terminal_private_key"] = terminalKey; }
+        if (tkey) tkey.close();
+    }
     return true;
+}
+
+// With the vault unlocked, wake_key.pem / terminal_key.pem placed on the SD
+// card are moved into the encrypted vault and the plaintext files deleted.
+static void importKeysFromSd() {
+    if (!vault.unlocked) return;
+    if (!sdAvailable) { SPI.begin(40, 39, 14, 12); sdAvailable = SD.begin(12, SPI, 25000000); }
+    if (!sdAvailable) return;
+    struct { const char *path, *field, *label; String *target; } files[] = {
+        {"/wake_key.pem", "wake_private_key", "Wake", &privateKey},
+        {"/terminal_key.pem", "terminal_private_key", "Terminal", &terminalKey},
+    };
+    for (auto &f : files) {
+        if (!SD.exists(f.path)) continue;
+        File file = SD.open(f.path);
+        String key = file && file.size() > 0 && file.size() <= 8192 ? file.readString() : String();
+        if (file) file.close();
+        ssh_key parsed = nullptr;
+        if (!key.startsWith("-----BEGIN") ||
+            ssh_pki_import_privkey_base64(key.c_str(), nullptr, nullptr, nullptr, &parsed) != SSH_OK) {
+            if (parsed) ssh_key_free(parsed);
+            Serial.printf("vault: %s unreadable; not imported\n", f.path);
+            status = String(f.path + 1) + " unreadable; not imported"; continue;
+        }
+        ssh_key_free(parsed);
+        String old = configDoc[f.field] | "";
+        configDoc[f.field] = key;
+        if (!vault.save(configDoc)) {
+            configDoc[f.field] = old; status = String(f.label) + " key import failed"; continue;
+        }
+        *f.target = key;
+        bool removed = SD.remove(f.path);
+        Serial.printf("vault: %s imported, SD copy %s\n", f.path, removed ? "removed" : "NOT removed");
+        status = removed ? String(f.label) + " SSH key imported" : String("Key imported; delete ") + (f.path + 1);
+    }
+    // Away VPN profile: /backup_wg.json holds the backup_wg object (address,
+    // private_key, public_key, endpoint, port). Validated, sealed, then deleted.
+    if (SD.exists("/backup_wg.json")) {
+        File file = SD.open("/backup_wg.json");
+        JsonDocument wg;
+        bool parsed = file && file.size() > 0 && file.size() <= 1024 && !deserializeJson(wg, file);
+        if (file) file.close();
+        BackupRoute probe;
+        if (!parsed || !probe.load(wg.as<JsonVariantConst>())) {
+            Serial.println("vault: /backup_wg.json invalid; not imported");
+            status = "backup_wg.json invalid; not imported";
+        } else {
+            JsonDocument old; old.set(configDoc["backup_wg"]);
+            configDoc["backup_wg"] = wg.as<JsonObjectConst>();
+            if (!vault.save(configDoc)) {
+                configDoc["backup_wg"] = old.as<JsonVariantConst>(); status = "VPN import failed";
+            } else {
+                backupRoute.load(configDoc["backup_wg"].as<JsonVariantConst>());
+                bool removed = SD.remove("/backup_wg.json");
+                Serial.printf("vault: /backup_wg.json imported, SD copy %s\n", removed ? "removed" : "NOT removed");
+                status = removed ? "Away VPN profile imported" : "VPN imported; delete backup_wg.json";
+            }
+        }
+        wg.clear();
+    }
 }
 
 // Keep non-Wi-Fi settings and key material unchanged during keyboard setup.
 static bool saveWifi() {
+    bool conflicts = editingHome
+        ? (nextSsid == ssid || (!hotspotSsid.isEmpty() && nextSsid == hotspotSsid))
+        : (isHomeSsid(nextSsid) || (editingHotspot ? nextSsid == ssid : nextSsid == hotspotSsid));
+    if (conflicts) { status = "Home, travel and hotspot names must differ"; return false; }
     if (vault.unlocked) {
-        const char *nameKey = editingHome ? "home_wifi_ssid" : editingHotspot ? "hotspot_wifi_ssid" : "wifi_ssid";
-        const char *passwordKey = editingHome ? "home_wifi_password" : editingHotspot ? "hotspot_wifi_password" : "wifi_password";
-        if ((!editingHome && nextSsid == homeSsid) || (!editingHotspot && nextSsid == hotspotSsid) ||
-            ((editingHome || editingHotspot) && nextSsid == ssid)) return false;
-        String oldName = configDoc[nameKey] | "", oldPassword = configDoc[passwordKey] | "";
-        configDoc[nameKey] = nextSsid; configDoc[passwordKey] = wifiInput;
+        // Hotspot / travel edits remain single-field updates.
+        if (!editingHome && !editingHotspot) {
+            const char *nameKey = "wifi_ssid", *passwordKey = "wifi_password";
+            if (nextSsid == ssid && wifiInput == password) { status = "Unchanged"; return false; }
+            String oldName = configDoc[nameKey] | "", oldPassword = configDoc[passwordKey] | "";
+            configDoc[nameKey] = nextSsid; configDoc[passwordKey] = wifiInput;
+            if (!vault.save(configDoc)) {
+                configDoc[nameKey] = oldName; configDoc[passwordKey] = oldPassword;
+                return false;
+            }
+            ssid = nextSsid; password = wifiInput;
+            configureNetworks();
+            return true;
+        }
+        if (editingHotspot) {
+            const char *nameKey = "hotspot_wifi_ssid", *passwordKey = "hotspot_wifi_password";
+            if (nextSsid == hotspotSsid && wifiInput == hotspotPassword) { status = "Unchanged"; return false; }
+            String oldName = configDoc[nameKey] | "", oldPassword = configDoc[passwordKey] | "";
+            configDoc[nameKey] = nextSsid; configDoc[passwordKey] = wifiInput;
+            if (!vault.save(configDoc)) {
+                configDoc[nameKey] = oldName; configDoc[passwordKey] = oldPassword;
+                return false;
+            }
+            hotspotSsid = nextSsid; hotspotPassword = wifiInput;
+            configureNetworks();
+            return true;
+        }
+        // Home entry edit – either append or update an existing slot.
+        String newSsid = nextSsid, newPw = wifiInput;
+        HomeEntry oldEntries[MAX_HOME_ENTRIES];
+        memcpy(oldEntries, homeEntries, sizeof(homeEntries));
+        int oldCount = homeCount;
+        bool oldLegacy = legacyHome;
+        JsonDocument oldConfig;
+        oldConfig.set(configDoc);
+        int slot = -1;
+        for (int i = 0; i < MAX_HOME_ENTRIES; ++i) {
+            if (String(homeEntries[i].ssid) == newSsid) { slot = i; break; }
+        }
+        if (slot < 0) {
+            // Find empty slot.
+            for (int i = 0; i < MAX_HOME_ENTRIES; ++i) {
+                if (!homeEntries[i].ssid[0]) { slot = i; break; }
+            }
+        }
+        if (slot < 0 || slot >= MAX_HOME_ENTRIES) { status = "Maximum 8 home Wi-Fi entries reached"; return false; }
+        memset(homeEntries[slot].ssid, 0, sizeof(homeEntries[slot].ssid));
+        memset(homeEntries[slot].password, 0, sizeof(homeEntries[slot].password));
+        strncpy(homeEntries[slot].ssid, newSsid.c_str(), sizeof(homeEntries[slot].ssid) - 1);
+        strncpy(homeEntries[slot].password, newPw.c_str(), sizeof(homeEntries[slot].password) - 1);
+        if (slot >= homeCount) homeCount = slot + 1;
+        legacyHome = false;
+        // Serialise to config doc as home_entries[].
+        JsonArray arr = configDoc["home_entries"].to<JsonArray>();
+        // Remove any prior stale legacy keys so they don't persist.
+        configDoc.remove("home_wifi_ssid");
+        configDoc.remove("home_wifi_password");
+        // Clear array first for re-serialization.
+        arr.clear();
+        for (int i = 0; i < homeCount; ++i) {
+            JsonObject obj = arr.createNestedObject();
+            obj["ssid"] = homeEntries[i].ssid;
+            obj["password"] = homeEntries[i].password;
+        }
         if (!vault.save(configDoc)) {
-            configDoc[nameKey] = oldName; configDoc[passwordKey] = oldPassword;
+            configDoc.set(oldConfig);
+            memcpy(homeEntries, oldEntries, sizeof(homeEntries));
+            homeCount = oldCount; legacyHome = oldLegacy;
             return false;
         }
-        if (editingHome) { homeSsid = nextSsid; homePassword = wifiInput; }
-        else if (editingHotspot) { hotspotSsid = nextSsid; hotspotPassword = wifiInput; }
-        else { ssid = nextSsid; password = wifiInput; }
-        configureNetworks(); return true;
+        configureNetworks();
+        if (newSsid.length() > 0) {
+            homeNetworkRequested = true;
+            picker.request();
+            status = "Connecting to saved home Wi-Fi...";
+        }
+        return true;
     }
 
-    File file = SD.open("/wake.json");
+    // SD-card path; write Home entries in the same multi-network format.
+    // Without usable storage (diagnostic build, no card, or no wake.json) a Home
+    // network is still used for this session; it is just not remembered.
+    auto useHomeUnsaved = [&]() {
+        if (!editingHome) return false;
+        int slot = -1;
+        for (int i = 0; i < homeCount; ++i) if (nextSsid == homeEntries[i].ssid) { slot = i; break; }
+        if (slot < 0) slot = homeCount < MAX_HOME_ENTRIES ? homeCount : MAX_HOME_ENTRIES - 1;
+        memset(&homeEntries[slot], 0, sizeof(homeEntries[slot]));
+        strncpy(homeEntries[slot].ssid, nextSsid.c_str(), sizeof(homeEntries[slot].ssid) - 1);
+        strncpy(homeEntries[slot].password, wifiInput.c_str(), sizeof(homeEntries[slot].password) - 1);
+        if (slot >= homeCount) homeCount = slot + 1;
+        legacyHome = false;
+        configureNetworks();
+        homeNetworkRequested = true;
+        picker.request();
+        status = "Home Wi-Fi not saved (no SD); joining";
+        return true;
+    };
+    File file = sdAvailable ? SD.open("/wake.json") : File();
     JsonDocument doc;
-    if (!file || deserializeJson(doc, file)) return false;
+    if (!file || deserializeJson(doc, file)) {
+        if (file) file.close();
+        return useHomeUnsaved();
+    }
     file.close();
-    if ((!editingHome && nextSsid == homeSsid) || (!editingHotspot && nextSsid == hotspotSsid) ||
-        ((editingHome || editingHotspot) && nextSsid == ssid)) return false;
-    doc[editingHome ? "home_wifi_ssid" : editingHotspot ? "hotspot_wifi_ssid" : "wifi_ssid"] = nextSsid;
-    doc[editingHome ? "home_wifi_password" : editingHotspot ? "hotspot_wifi_password" : "wifi_password"] = wifiInput;
+    HomeEntry oldEntries[MAX_HOME_ENTRIES];
+    memcpy(oldEntries, homeEntries, sizeof(homeEntries));
+    int oldCount = homeCount;
+    bool oldLegacy = legacyHome;
+    auto rollbackHome = [&]() {
+        memcpy(homeEntries, oldEntries, sizeof(homeEntries));
+        homeCount = oldCount; legacyHome = oldLegacy;
+    };
+    if (editingHome) {
+        int slot = -1;
+        for (int i = 0; i < homeCount; ++i) if (nextSsid == homeEntries[i].ssid) { slot = i; break; }
+        if (slot < 0) slot = homeCount;
+        if (slot >= MAX_HOME_ENTRIES) { status = "Maximum 8 home Wi-Fi entries reached"; return false; }
+        strncpy(homeEntries[slot].ssid, nextSsid.c_str(), sizeof(homeEntries[slot].ssid) - 1);
+        strncpy(homeEntries[slot].password, wifiInput.c_str(), sizeof(homeEntries[slot].password) - 1);
+        if (slot >= homeCount) ++homeCount;
+        JsonArray arr = doc["home_entries"].to<JsonArray>();
+        arr.clear();
+        for (int i = 0; i < homeCount; ++i) {
+            JsonObject obj = arr.createNestedObject();
+            obj["ssid"] = homeEntries[i].ssid;
+            obj["password"] = homeEntries[i].password;
+        }
+        doc.remove("home_wifi_ssid"); doc.remove("home_wifi_password");
+    } else {
+        const char *name = editingHotspot ? "hotspot_wifi_ssid" : "wifi_ssid";
+        const char *pass = editingHotspot ? "hotspot_wifi_password" : "wifi_password";
+        if (nextSsid == (editingHotspot ? hotspotSsid : ssid)) return false;
+        doc[name] = nextSsid; doc[pass] = wifiInput;
+    }
     SD.remove("/wake.json.tmp");
     File output = SD.open("/wake.json.tmp", FILE_WRITE);
-    if (!output) return false;
+    if (!output) { rollbackHome(); return false; }
     size_t expected = measureJson(doc);
     size_t written = serializeJson(doc, output);
     output.flush();
     output.close();
-    if (written != expected) { SD.remove("/wake.json.tmp"); return false; }
-    // Preserve the prior configuration until its replacement is safely written.
+    if (written != expected) { SD.remove("/wake.json.tmp"); rollbackHome(); return false; }
     SD.remove("/wake.json.bak");
-    if (!SD.rename("/wake.json", "/wake.json.bak")) return false;
+    if (!SD.rename("/wake.json", "/wake.json.bak")) { rollbackHome(); return false; }
     if (!SD.rename("/wake.json.tmp", "/wake.json")) {
         SD.rename("/wake.json.bak", "/wake.json");
+        rollbackHome();
         return false;
     }
-    if (editingHome) { homeSsid = nextSsid; homePassword = wifiInput; }
+    // Update in-memory state from the written values.
+    if (editingHome) { legacyHome = false; }
     else if (editingHotspot) { hotspotSsid = nextSsid; hotspotPassword = wifiInput; }
     else { ssid = nextSsid; password = wifiInput; }
-    configDoc[editingHome ? "home_wifi_ssid" : editingHotspot ? "hotspot_wifi_ssid" : "wifi_ssid"] = nextSsid;
-    configDoc[editingHome ? "home_wifi_password" : editingHotspot ? "hotspot_wifi_password" : "wifi_password"] = wifiInput;
+    configDoc.set(doc);
     configureNetworks();
+    if (editingHome) {
+        homeNetworkRequested = true;
+        picker.request();
+        status = "Connecting to saved home Wi-Fi...";
+    }
     return true;
 }
 
@@ -296,7 +723,10 @@ static bool pinned(ssh_session session, const String &expected) {
         while (encodedLength && encoded[encodedLength - 1] == '=') --encodedLength;
         encoded[encodedLength] = 0;
         match = expected == String("SHA256:") + reinterpret_cast<char *>(encoded);
-    }
+        // The fingerprint is public; logging it shows what to pin after a mismatch.
+        if (!match) Serial.printf("ssh host key: server sent SHA256:%s, config pins %s\n",
+            reinterpret_cast<char *>(encoded), expected.c_str());
+    } else Serial.println("ssh host key: could not read the server key");
     if (hash) ssh_clean_pubkey_hash(&hash);
     if (key) ssh_key_free(key);
     return match;
@@ -309,11 +739,31 @@ static void clearPassword(String &value) {
 
 static void startNetwork() {
     static bool sshStarted = false;
-    if (!sshStarted) { libssh_begin(); sshStarted = true; }
+    if (!sshStarted) {
+        libssh_begin(); sshStarted = true;
+        // Serial diagnostics: why a join failed, and which network was joined.
+        WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
+            const uint8_t *b = info.wifi_sta_disconnected.bssid;
+            Serial.printf("wifi: disconnected from '%.*s' bssid %02x:%02x:%02x:%02x:%02x:%02x, reason %d\n",
+                int(info.wifi_sta_disconnected.ssid_len), reinterpret_cast<const char *>(info.wifi_sta_disconnected.ssid),
+                b[0], b[1], b[2], b[3], b[4], b[5], int(info.wifi_sta_disconnected.reason));
+            picker.onDisconnect(b, info.wifi_sta_disconnected.reason);
+        }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+        WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) {
+            Serial.printf("wifi: joined '%s' bssid %s channel %d, address %s\n", WiFi.SSID().c_str(),
+                WiFi.BSSIDstr().c_str(), int(WiFi.channel()), WiFi.localIP().toString().c_str());
+        }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
+    }
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
     bool erased = !vault.unlocked || WiFi.eraseAP();
+    // esp_wifi_restore() inside eraseAP() resets the driver without Arduino
+    // noticing, so WiFi.mode(WIFI_STA) alone is a no-op and every scan or
+    // connect then fails ("disconnect failed!", scan -2). Cycle the radio.
+    WiFi.mode(WIFI_OFF);
+    delay(50);
     WiFi.mode(WIFI_STA);
+    Serial.printf("wifi: radio started, mode %d\n", int(WiFi.getMode()));
     WiFi.setAutoReconnect(true);
     configureNetworks();
     status = erased ? "S: travel setup; H: home setup" : "Old Wi-Fi erase failed; check device";
@@ -350,70 +800,177 @@ static bool backupVaultToSd() {
     return true;
 }
 
+// Remove plaintext provisioning files once the vault is verified.
+static bool removePlainSdFiles() {
+    bool removed = true;
+    for (const char *path : {"/wake.json", "/wake.json.bak", "/wake.json.tmp", "/wake_key.pem"}) {
+        if (SD.exists(path) && !SD.remove(path)) removed = false;
+    }
+    return removed;
+}
+
+// Start a new vault, or convert a v1 one: new data key and recovery code.
+static bool beginFreshVault() {
+    // Enable the RF entropy source before generating keys. No credentials are
+    // submitted by enabling station mode.
+    WiFi.persistent(false); WiFi.mode(WIFI_STA);
+    if (!vault.prepareFresh(recoveryCode)) { status = "Key generation failed"; return false; }
+    clearPassword(vaultInput);
+    vaultMode = VaultMode::ShowRecovery; status = "";
+    return true;
+}
+
+// Log whether libssh can parse each stored key (it cannot read every format).
+static void checkKeys() {
+    for (int i = 0; i < 2; ++i) {
+        const String &pem = i == 0 ? privateKey : terminalKey;
+        if (pem.isEmpty()) { Serial.printf("keys: %s key not set\n", i == 0 ? "wake" : "terminal"); continue; }
+        ssh_key key = nullptr;
+        bool ok = ssh_pki_import_privkey_base64(pem.c_str(), nullptr, nullptr, nullptr, &key) == SSH_OK;
+        Serial.printf("keys: %s key (%s) %s\n", i == 0 ? "wake" : "terminal",
+            pem.substring(0, pem.indexOf('\n')).c_str(), ok ? "loads OK" : "FAILS TO LOAD");
+        if (key) ssh_key_free(key);
+    }
+}
+
+static void vaultFinished() {
+    importVault.clear(); vaultMode = VaultMode::Off; startNetwork();
+    importKeysFromSd();
+    checkKeys();
+}
+
 static void vaultKeys(const Keyboard_Class::KeysState &keys) {
     if (static_cast<int32_t>(millis() - unlockAfter) < 0) return;
-    for (char c : keys.word) {
-        if (keys.fn && (c == 'q' || c == 'Q') && vaultMode != VaultMode::Unlock) {
-            clearPassword(vaultInput); clearPassword(vaultNewPassphrase);
-            vaultMode = VaultMode::Off; startNetwork(); status = "Legacy SD mode; E encrypts storage"; return;
+    for (char c : pressedChars(keys)) {
+        if (keys.fn && (c == 'q' || c == 'Q') && (changingPin || rotatingRecovery) &&
+            (vaultMode == VaultMode::CheckPin || vaultMode == VaultMode::NewPin || vaultMode == VaultMode::ConfirmPin)) {
+            clearPassword(vaultInput); clearPassword(vaultNewPin);
+            changingPin = false; vaultMode = VaultMode::Off; status = "PIN unchanged"; return;
         }
+        if (keys.fn && (c == 'q' || c == 'Q') && vaultFromSdPlaintext &&
+            (vaultMode == VaultMode::ShowRecovery || vaultMode == VaultMode::NewPin || vaultMode == VaultMode::ConfirmPin)) {
+            clearPassword(vaultInput); clearPassword(vaultNewPin); clearPassword(recoveryCode);
+            vault.lock(); vaultFromSdPlaintext = false;
+            vaultMode = VaultMode::Off; startNetwork(); status = "Not encrypted; E encrypts storage"; return;
+        }
+        if (keys.fn && (c == 'r' || c == 'R') && vaultMode == VaultMode::Unlock) {
+            clearPassword(vaultInput); vaultMode = VaultMode::Recovery; status = "Letters/digits; dashes optional"; return;
+        }
+        if (keys.fn) return;
     }
-    for (char c : keys.word) if (c >= 32 && c <= 126 && vaultInput.length() < 128) vaultInput += c;
-    if (keys.del && !vaultInput.isEmpty()) vaultInput.remove(vaultInput.length() - 1);
+    const bool pinEntry = vaultMode == VaultMode::Unlock || vaultMode == VaultMode::NewPin ||
+        vaultMode == VaultMode::ConfirmPin || vaultMode == VaultMode::CheckPin;
+    for (char c : keys.word) {
+        if (pinEntry && (c < '0' || c > '9')) continue;
+        if (c >= 32 && c <= 126 && vaultInput.length() < (pinEntry ? 12u : 128u)) vaultInput += c;
+    }
+    if (erasePressed(keys) && !vaultInput.isEmpty()) vaultInput.remove(vaultInput.length() - 1);
     if (!keys.enter) return;
-    if (vaultMode == VaultMode::NewPassphrase) {
-        if (vaultInput.length() < 12) { status = "Use at least 12 characters"; return; }
-        vaultNewPassphrase = vaultInput; clearPassword(vaultInput);
-        vaultMode = VaultMode::ConfirmPassphrase; status = "ENTER encrypts; SD originals removed";
-    } else if (vaultMode == VaultMode::ConfirmPassphrase) {
-        if (vaultInput != vaultNewPassphrase) {
-            clearPassword(vaultInput); clearPassword(vaultNewPassphrase);
-            vaultMode = VaultMode::NewPassphrase; status = "Passphrases differ; try again"; return;
+
+    switch (vaultMode) {
+    case VaultMode::ShowRecovery: {
+        String last = recoveryCode.substring(recoveryCode.length() - 4);
+        if (CredentialVault::normalizeCode(vaultInput) != last) {
+            clearPassword(vaultInput); status = "Doesn't match; check the code"; return;
+        }
+        clearPassword(vaultInput);
+        if (rotatingRecovery) {
+            rotatingRecovery = false; clearPassword(recoveryCode);
+            vaultMode = VaultMode::Off; status = "New recovery code saved"; return;
+        }
+        vaultMode = VaultMode::NewPin; status = "";
+        return;
+    }
+    case VaultMode::CheckPin: {
+        status = "Checking..."; draw();
+        bool ok = vault.checkPin(vaultInput);
+        clearPassword(vaultInput);
+        if (!ok) {
+            unlockAfter = millis() + 2000;
+            status = String("Wrong PIN; ") + (CredentialVault::maxPinFailures - vault.failures()) + " tries left"; return;
+        }
+        vaultMode = VaultMode::NewPin; status = "";
+        return;
+    }
+    case VaultMode::NewPin:
+        if (!CredentialVault::validPin(vaultInput)) { clearPassword(vaultInput); status = "Use 8-12 digits"; return; }
+        vaultNewPin = vaultInput; clearPassword(vaultInput);
+        vaultMode = VaultMode::ConfirmPin; status = "";
+        return;
+    case VaultMode::ConfirmPin: {
+        if (vaultInput != vaultNewPin) {
+            clearPassword(vaultInput); clearPassword(vaultNewPin);
+            vaultMode = VaultMode::NewPin; status = "PINs differ; try again"; return;
         }
         status = "Encrypting and verifying..."; draw();
-        // Enable the RF entropy source before generating the vault's random
-        // salt/nonce. No credentials are submitted by enabling station mode.
-        WiFi.persistent(false); WiFi.mode(WIFI_STA);
-        bool created = vault.create(vaultInput, configDoc);
+        String pin = vaultInput;
+        clearPassword(vaultInput); clearPassword(vaultNewPin);
+        bool saved = vault.setPin(pin, configDoc);
         JsonDocument check;
-        bool verified = created && vault.unlock(vaultInput, check) &&
-            check["wake_private_key"].as<String>() == privateKey &&
-            measureJson(check) == measureJson(configDoc);
-        clearPassword(vaultInput); clearPassword(vaultNewPassphrase);
+        size_t expected = measureJson(configDoc);
+        bool verified = saved && vault.unlockPin(pin, check) == CredentialVault::PinResult::Ok &&
+            check["wake_private_key"].as<String>() == privateKey && measureJson(check) == expected;
+        clearPassword(pin);
+        Serial.printf("vault: PIN set saved=%d verified=%d\n", int(saved), int(verified));
         if (!verified) {
-            // If a vault was committed, require its passphrase on next boot;
-            // keep SD recovery files intact on any failed verification.
-            vaultMode = VaultMode::Off;
-            ready = false;
-            status = "Vault not verified; SD files retained"; return;
+            // Keep SD originals; the recovery code opens whatever was committed.
+            vaultMode = VaultMode::Off; ready = false; vault.lock(); configDoc.clear();
+            status = "Vault not verified; SD files kept"; return;
         }
-        bool removed = true;
-        for (const char *path : {"/wake.json", "/wake.json.bak", "/wake.json.tmp", "/wake_key.pem"}) {
-            if (SD.exists(path) && !SD.remove(path)) removed = false;
-        }
-        // Clear credentials saved by older firmware's Wi-Fi driver. New
-        // connections use RAM-only storage through persistent(false).
-        startNetwork();
-        vaultMode = VaultMode::Off;
+        clearPassword(recoveryCode);
+        if (changingPin) { changingPin = false; vaultMode = VaultMode::Off; status = "PIN changed"; return; }
+        bool removed = !vaultFromSdPlaintext || removePlainSdFiles();
+        vaultFromSdPlaintext = false;
+        vaultFinished();
         if (!removed) status = "Vault saved; remove plaintext SD files";
-        else if (!status.startsWith("Old Wi-Fi")) status = "Vault saved; unlock required next boot";
-    } else if (vaultMode == VaultMode::Unlock) {
+        else if (!status.startsWith("Old Wi-Fi")) status = "PIN set; needed at every boot";
+        return;
+    }
+    case VaultMode::Unlock: {
         status = "Unlocking..."; draw();
-        bool ok = importVault.empty() ? vault.unlock(vaultInput, configDoc) :
+        auto result = vault.unlockPin(vaultInput, configDoc);
+        clearPassword(vaultInput);
+        Serial.printf("vault: PIN unlock result %d, failures %d\n", int(result), int(vault.failures()));
+        if (result == CredentialVault::PinResult::LockedOut) {
+            vaultMode = VaultMode::Recovery; status = "PIN erased; enter recovery code"; return;
+        }
+        if (result != CredentialVault::PinResult::Ok) {
+            ++unlockFailures;
+            unlockAfter = millis() + (unlockFailures < 4 ? 1000 : unlockFailures * 2000);
+            status = result == CredentialVault::PinResult::Wrong ? "Wrong PIN" : "Vault read error"; return;
+        }
+        unlockFailures = 0;
+        ready = loadConfig();
+        if (ready) vaultFinished(); else { configDoc.clear(); vault.lock(); }
+        return;
+    }
+    case VaultMode::Recovery:
+    case VaultMode::Import:
+    case VaultMode::Legacy: {
+        status = "Unlocking..."; draw();
+        const bool v1 = vaultMode == VaultMode::Legacy ||
+            (vaultMode == VaultMode::Import && CredentialVault::isV1Blob(importVault));
+        bool ok = vaultMode == VaultMode::Recovery ? vault.unlockRecovery(vaultInput, configDoc) :
+            vaultMode == VaultMode::Legacy ? vault.unlockLegacy(vaultInput, configDoc) :
             vault.unlockImported(vaultInput, importVault, configDoc);
         clearPassword(vaultInput);
+        Serial.printf("vault: %s unlock %s\n", v1 ? "passphrase" : "recovery", ok ? "ok" : "failed");
         if (!ok) {
             ++unlockFailures;
             unlockAfter = millis() + (unlockFailures < 6 ? unlockFailures * 1000 : 30000);
             status = "Unlock failed; wait, then retry"; return;
         }
         unlockFailures = 0;
+        // v1 data is re-encrypted under a fresh key; v2 keeps its key and
+        // recovery code and only needs a new PIN.
+        if (v1 && !vault.prepareFresh(recoveryCode)) { configDoc.clear(); status = "Key generation failed"; return; }
         ready = loadConfig();
-        if (ready && !importVault.empty() && !vault.commitImported(importVault)) {
-            ready = false; status = "Internal storage full/write failed";
-        }
-        if (ready) { importVault.clear(); vaultMode = VaultMode::Off; startNetwork(); }
-        else { configDoc.clear(); vault.lock(); }
+        if (!ready) { configDoc.clear(); vault.lock(); return; }
+        vaultMode = v1 ? VaultMode::ShowRecovery : VaultMode::NewPin;
+        status = v1 ? "" : "Choose a new PIN";
+        return;
+    }
+    default: return;
     }
 }
 
@@ -429,6 +986,114 @@ static void terminalOutput(const char *data, size_t length) {
             length -= n;
         }
     }
+}
+
+// ---- Jump through the helper -------------------------------------------------------
+// libssh's own ProxyJump needs pthreads/AF_UNIX, which this build lacks. So:
+// SSH to the helper as the restricted jump user, open a direct-tcpip channel to
+// the server:22, and bridge it to a loopback TCP socket that the normal terminal
+// session uses as its transport (SSH_OPTIONS_FD). The the server session is still
+// end-to-end encrypted and its host key is still pinned; the helper only relays.
+struct JumpTunnel { ssh_session session; ssh_channel channel; int fd; };
+
+static void jumpPumpTask(void *arg) {
+    auto *t = static_cast<JumpTunnel *>(arg);
+    char buffer[512];
+    int flags = fcntl(t->fd, F_GETFL, 0);
+    fcntl(t->fd, F_SETFL, flags | O_NONBLOCK);
+    bool running = true;
+    while (running) {
+        bool idle = true;
+        int n = recv(t->fd, buffer, sizeof(buffer), 0);
+        if (n > 0) {
+            idle = false;
+            if (ssh_channel_write(t->channel, buffer, n) == SSH_ERROR) break;
+        } else if (n == 0) break;
+        else if (errno != EAGAIN && errno != EWOULDBLOCK) break;
+        n = ssh_channel_read_nonblocking(t->channel, buffer, sizeof(buffer), 0);
+        if (n == SSH_ERROR) break;
+        if (n > 0) {
+            idle = false;
+            for (int sent = 0; sent < n && running;) {
+                int w = send(t->fd, buffer + sent, n - sent, 0);
+                if (w > 0) sent += w;
+                else if (errno == EAGAIN || errno == EWOULDBLOCK) vTaskDelay(1);
+                else running = false;
+            }
+        } else if (ssh_channel_is_eof(t->channel)) break;
+        if (idle) vTaskDelay(pdMS_TO_TICKS(4));
+    }
+    Serial.println("jump: tunnel closed");
+    ::close(t->fd);
+    ssh_channel_close(t->channel); ssh_channel_free(t->channel);
+    ssh_disconnect(t->session); ssh_free(t->session);
+    delete t;
+    vTaskDelete(nullptr);
+}
+
+// Returns the local socket for the server session, or -1 with err set.
+static int openJumpTunnel(String &err) {
+    if (terminalKey.isEmpty()) { err = "No terminal key for the jump"; return -1; }
+    String helperHost = (atHome() || vpnWanted()) && !homeHost.isEmpty() ? homeHost : host;
+    ssh_session session = ssh_new();
+    if (!session) { err = "Not enough memory for jump"; return -1; }
+    long timeout = 10;
+    ssh_options_set(session, SSH_OPTIONS_HOST, helperHost.c_str());
+    ssh_options_set(session, SSH_OPTIONS_USER, jumpUser.c_str());
+    ssh_options_set(session, SSH_OPTIONS_HOSTKEYS, "ssh-ed25519");
+    ssh_options_set(session, SSH_OPTIONS_PORT, &port);
+    ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeout);
+    ssh_channel channel = nullptr;
+    ssh_key key = nullptr;
+    int listener = -1, client = -1, accepted = -1;
+    do {
+        if (ssh_connect(session) != SSH_OK) { err = helperName + " unreachable"; break; }
+        if (!pinned(session, fingerprint)) { err = helperName + " host key mismatch"; break; }
+        if (ssh_pki_import_privkey_base64(terminalKey.c_str(), nullptr, nullptr, nullptr, &key) != SSH_OK) { err = "Terminal key unreadable"; break; }
+        if (ssh_userauth_publickey(session, nullptr, key) != SSH_AUTH_SUCCESS) {
+            Serial.printf("jump: %s@%s refused key: %s\n", jumpUser.c_str(), helperHost.c_str(), ssh_get_error(session));
+            err = helperName + " refused jump login"; break;
+        }
+        channel = ssh_channel_new(session);
+        if (!channel || ssh_channel_open_forward(channel, terminalHost.c_str(), terminalPort, "127.0.0.1", 22) != SSH_OK) {
+            Serial.printf("jump: forward to %s:%u refused: %s\n", terminalHost.c_str(), terminalPort, ssh_get_error(session));
+            err = helperName + " refused forward to " + serverName; break;
+        }
+        sockaddr_in address = {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t length = sizeof(address);
+        listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listener < 0 || bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 ||
+            listen(listener, 1) != 0 || getsockname(listener, reinterpret_cast<sockaddr *>(&address), &length) != 0) {
+            err = "Loopback socket failed"; break;
+        }
+        client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (client < 0 || connect(client, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 ||
+            (accepted = accept(listener, nullptr, nullptr)) < 0) { err = "Loopback connect failed"; break; }
+        ::close(listener); listener = -1;
+        ssh_key_free(key); key = nullptr;
+        auto *tunnel = new JumpTunnel{session, channel, accepted};
+        if (xTaskCreate(jumpPumpTask, "jump-tunnel", 12288, tunnel, 1, nullptr) != pdPASS) {
+            delete tunnel; err = "Not enough memory for jump"; break;
+        }
+        Serial.printf("jump: tunnel via %s@%s to %s:%u open\n", jumpUser.c_str(), helperHost.c_str(), terminalHost.c_str(), terminalPort);
+        return client;
+    } while (false);
+    if (listener >= 0) ::close(listener);
+    if (accepted >= 0) ::close(accepted);
+    if (client >= 0) ::close(client);
+    if (key) ssh_key_free(key);
+    if (channel) ssh_channel_free(channel);
+    ssh_disconnect(session); ssh_free(session);
+    return -1;
+}
+
+static void terminalNote(const char *text) {
+    TerminalOutput output = {};
+    snprintf(output.text, sizeof(output.text), "%s", text);
+    output.length = strlen(output.text);
+    xQueueSend(terminalRx, &output, pdMS_TO_TICKS(50));
 }
 
 static void terminalTask(void *) {
@@ -452,13 +1117,58 @@ static void terminalTask(void *) {
             bridgeFd = tunnel.fd;
             if (bridgeFd < 0) { bridgeMessage = "Watchdog: " + tunnel.status; message = bridgeMessage.c_str(); break; }
             if (ssh_options_set(session, SSH_OPTIONS_FD, &bridgeFd) != SSH_OK) break;
+        } else {
+            bool viaJump = terminalRoute == "jump";
+            if (terminalRoute == "auto") {
+                WiFiClient probe;
+                viaJump = !probe.connect(terminalActiveHost.c_str(), terminalPort, 3000);
+                probe.stop();
+                if (viaJump) terminalNote(("Direct route down; trying via " + helperName + "...\r\n").c_str());
+            }
+            if (viaJump) {
+                bridgeFd = openJumpTunnel(bridgeMessage);
+                if (bridgeFd < 0) { message = bridgeMessage.c_str(); break; }
+                terminalNote(("Tunnel via " + helperName + " open\r\n").c_str());
+                if (ssh_options_set(session, SSH_OPTIONS_FD, &bridgeFd) != SSH_OK) break;
+            }
         }
-        if (ssh_connect(session) != SSH_OK) { message = "Connection failed; check VPN/LAN route"; break; }
+        if (ssh_connect(session) != SSH_OK) {
+            Serial.printf("ssh connect %s:%u failed: %s\n", terminalActiveHost.c_str(), terminalPort, ssh_get_error(session));
+            message = "Connection failed; check VPN/LAN route"; break;
+        }
         connected = true;
         if (!pinned(session, terminalPin)) { message = "Host key mismatch; login blocked"; break; }
         if (terminalStop.load()) break;
-        if (ssh_userauth_password(session, nullptr, terminalPassword.c_str()) != SSH_AUTH_SUCCESS) {
-            message = "SSH login rejected"; break;
+        // Ask which logins the server offers; many use keyboard-interactive
+        // (PAM) instead of the plain password method.
+        int auth = ssh_userauth_none(session, nullptr);
+        int methods = auth == SSH_AUTH_SUCCESS ? 0 : ssh_userauth_list(session, nullptr);
+        if (auth != SSH_AUTH_SUCCESS && !terminalKey.isEmpty() && (methods & SSH_AUTH_METHOD_PUBLICKEY)) {
+            ssh_key key = nullptr;
+            if (ssh_pki_import_privkey_base64(terminalKey.c_str(), nullptr, nullptr, nullptr, &key) == SSH_OK) {
+                auth = ssh_userauth_publickey(session, nullptr, key);
+                ssh_key_free(key);
+                Serial.printf("ssh terminal key login as %s: %s\n", terminalUser.c_str(),
+                    auth == SSH_AUTH_SUCCESS ? "ok" : ssh_get_error(session));
+            } else Serial.println("ssh terminal key could not be loaded");
+        }
+        if (auth != SSH_AUTH_SUCCESS && (methods & SSH_AUTH_METHOD_PASSWORD))
+            auth = ssh_userauth_password(session, nullptr, terminalPassword.c_str());
+        if (auth != SSH_AUTH_SUCCESS && (methods & SSH_AUTH_METHOD_INTERACTIVE)) {
+            auth = ssh_userauth_kbdint(session, nullptr, nullptr);
+            for (int round = 0; auth == SSH_AUTH_INFO && round < 4; ++round) {
+                int prompts = ssh_userauth_kbdint_getnprompts(session);
+                for (int i = 0; i < prompts; ++i)
+                    ssh_userauth_kbdint_setanswer(session, i, terminalPassword.c_str());
+                auth = ssh_userauth_kbdint(session, nullptr, nullptr);
+            }
+        }
+        if (auth != SSH_AUTH_SUCCESS) {
+            Serial.printf("ssh login as %s failed (methods 0x%x): %s\n", terminalUser.c_str(), methods, ssh_get_error(session));
+            message = !terminalKey.isEmpty() && (methods & SSH_AUTH_METHOD_PUBLICKEY) ? "Terminal key not authorised" :
+                (methods & (SSH_AUTH_METHOD_PASSWORD | SSH_AUTH_METHOD_INTERACTIVE)) ?
+                "SSH login rejected" : "Server allows key login only; add terminal key";
+            break;
         }
         clearPassword(terminalPassword);
         if (terminalStop.load()) break;
@@ -515,6 +1225,7 @@ static void terminalTask(void *) {
     // libssh 0.10+ leaves caller-provided SSH_OPTIONS_FD sockets to the caller.
     if (bridgeFd >= 0) ::close(bridgeFd);
     TerminalOutput output = {};
+    Serial.printf("ssh terminal ended: %s\n", terminalStop.load() ? "Disconnected" : message);
     snprintf(output.text, sizeof(output.text), "\r\n[%s]\r\n", terminalStop.load() ? "Disconnected" : message);
     output.length = strlen(output.text);
     output.done = true;
@@ -540,7 +1251,7 @@ static void startTerminal() {
     terminalScreen.append(terminalActiveHost.c_str());
     terminalScreen.append("...\r\n");
     terminalMode = TerminalMode::Running;
-    if (xTaskCreate(terminalTask, "terminal-ssh", 24576, nullptr, 1, nullptr) != pdPASS) {
+    if (xTaskCreate(terminalTask, "terminal-ssh", 40960, nullptr, 1, nullptr) != pdPASS) {
         clearPassword(terminalPassword);
         terminalMode = TerminalMode::Off;
         status = "Not enough memory for SSH task";
@@ -548,10 +1259,9 @@ static void startTerminal() {
 }
 
 static void terminalKeys(const Keyboard_Class::KeysState &keys) {
-    for (char c : keys.word) {
+    for (char c : pressedChars(keys)) {
         if (keys.fn && (c == 'r' || c == 'R')) {
-            rotation = rotation == 1 ? 3 : 1;
-            M5Cardputer.Display.setRotation(rotation);
+            toggleRotation();
             return;
         }
         if (keys.fn && (c == 'q' || c == 'Q')) {
@@ -584,12 +1294,19 @@ static void terminalKeys(const Keyboard_Class::KeysState &keys) {
         for (char c : keys.word) {
             if (c >= 32 && c <= 126 && terminalInput.length() < limit) terminalInput += c;
         }
-        if (keys.del && !terminalInput.isEmpty()) terminalInput.remove(terminalInput.length() - 1);
+        if (erasePressed(keys) && !terminalInput.isEmpty()) terminalInput.remove(terminalInput.length() - 1);
         if (keys.enter && !terminalInput.isEmpty()) {
             if (terminalMode == TerminalMode::Username) {
                 terminalUser = terminalInput;
                 terminalInput = "";
-                terminalMode = TerminalMode::Password;
+                // Remember the user name for next time.
+                if (vault.unlocked && terminalUser != (configDoc["terminal_user"] | "")) {
+                    configDoc["terminal_user"] = terminalUser;
+                    if (!vault.save(configDoc)) Serial.println("vault: could not save terminal_user");
+                }
+                // With a terminal key there is no password to ask for.
+                if (!terminalKey.isEmpty()) startTerminal();
+                else terminalMode = TerminalMode::Password;
             } else {
                 terminalPassword = terminalInput;
                 clearPassword(terminalInput);
@@ -603,14 +1320,18 @@ static void terminalKeys(const Keyboard_Class::KeysState &keys) {
     char input[64];
     size_t n = 0;
     if (keys.fn) {
-        for (uint8_t hid : keys.hid_keys) {
-            char direction = hid == 0x33 ? 'A' : hid == 0x37 ? 'B' : hid == 0x38 ? 'C' : hid == 0x36 ? 'D' : 0;
-            if (direction && n + 3 <= sizeof(input)) {
-                input[n++] = 27;
-                input[n++] = terminalScreen.applicationCursor ? 'O' : '[';
-                input[n++] = direction;
-            } else if ((hid == 0x35 || hid == 0x2f) && n < sizeof(input)) input[n++] = 27;
+        // The library reports the Fn layer as flags: Fn+; , . / are the arrows,
+        // Fn+` is Escape and Fn+backspace is Delete.
+        const char directions[] = {keys.up ? 'A' : '\0', keys.down ? 'B' : '\0',
+            keys.right ? 'C' : '\0', keys.left ? 'D' : '\0'};
+        for (char direction : directions) {
+            if (!direction) continue;
+            input[n++] = 27;
+            input[n++] = terminalScreen.applicationCursor ? 'O' : '[';
+            input[n++] = direction;
         }
+        if (keys.esc) input[n++] = 27;
+        if (keys.del) { input[n++] = 27; input[n++] = '['; input[n++] = '3'; input[n++] = '~'; }
         if (uxQueueSpacesAvailable(terminalTx) >= n)
             for (size_t i = 0; i < n; ++i) xQueueSend(terminalTx, &input[i], 0);
         return;
@@ -634,7 +1355,7 @@ static void terminalKeys(const Keyboard_Class::KeysState &keys) {
         input[n++] = c;
     }
     if (keys.enter) input[n++] = '\r';
-    if (keys.del) input[n++] = 127;
+    if (erasePressed(keys)) input[n++] = 127;
     if (keys.tab) input[n++] = '\t';
     if (uxQueueSpacesAvailable(terminalTx) >= n) {
         for (size_t i = 0; i < n; ++i) xQueueSend(terminalTx, &input[i], 0);
@@ -647,11 +1368,11 @@ static void wakeTask(void *) {
         auto reply = watchdogClient.request(watchdogActiveHost, "WAKE_G4");
         result.accepted = reply.verified && (reply.status == "WAKE_SENT" || reply.status == "ALREADY_AWAKE");
         String text = reply.status == "WAKE_SENT" && reply.verified ? "Wake packet sent by watchdog" :
-            reply.status == "ALREADY_AWAKE" && reply.verified ? "Target is already reachable" : "Watchdog: " + reply.status;
+            reply.status == "ALREADY_AWAKE" && reply.verified ? serverName + " is already reachable" : "Watchdog: " + reply.status;
         snprintf(result.message, sizeof(result.message), "%s", text.c_str());
         xQueueSend(results, &result, portMAX_DELAY); vTaskDelete(nullptr); return;
     }
-    const char *message = "SSH failed";
+    String message = "SSH failed";
     ssh_session session = ssh_new();
     ssh_key key = nullptr;
     ssh_channel channel = nullptr;
@@ -664,13 +1385,17 @@ static void wakeTask(void *) {
             ssh_options_set(session, SSH_OPTIONS_HOSTKEYS, "ssh-ed25519") != SSH_OK ||
             ssh_options_set(session, SSH_OPTIONS_PORT, &port) != SSH_OK ||
             ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeout) != SSH_OK) break;
-        if (ssh_connect(session) != SSH_OK) { message = "SSH connection failed; check route"; break; }
+        if (ssh_connect(session) != SSH_OK) {
+            Serial.printf("ssh connect %s:%u failed: %s\n", activeHost.c_str(), port, ssh_get_error(session));
+            message = "SSH connection failed; check route"; break;
+        }
         connected = true;
         if (!pinned(session, fingerprint)) { message = "Host key mismatch; wake blocked"; break; }
         if (ssh_pki_import_privkey_base64(privateKey.c_str(), nullptr, nullptr, nullptr, &key) != SSH_OK) {
             message = "Cannot load dedicated private key"; break;
         }
         if (ssh_userauth_publickey(session, nullptr, key) != SSH_AUTH_SUCCESS) {
+            Serial.printf("ssh key login as %s failed: %s\n", user.c_str(), ssh_get_error(session));
             message = "SSH key rejected"; break;
         }
         channel = ssh_channel_new(session);
@@ -716,19 +1441,21 @@ static void wakeTask(void *) {
             } while (millis() - started < 15000);
         }
         bool successfulExit = exitState == SSH_OK && exitCode == 0 && exitSignal == nullptr;
+        Serial.printf("wake: %s replied '%s' exit=%d/%u eof=%d readFailed=%d\n", activeHost.c_str(), reply.c_str(),
+            exitState, unsigned(exitCode), int(ssh_channel_is_eof(channel)), int(readFailed));
         if (exitSignal) ssh_string_free_char(exitSignal);
         if (readFailed) message = "SSH interrupted; wake unconfirmed";
         else if (!ssh_channel_is_eof(channel)) message = "Helper timed out; wake unconfirmed";
-        else if (!successfulExit) message = "Helper failed; wake unconfirmed";
-        else if (!overflow && reply == "WAKE_SENT") { message = "Wake packet sent by Helper"; result.accepted = true; }
-        else if (!overflow && reply == "ALREADY_AWAKE") { message = "Target is already reachable"; result.accepted = true; }
+        else if (!successfulExit) message = helperName + " failed; wake unconfirmed";
+        else if (!overflow && reply == "WAKE_SENT") { message = "Wake packet sent by " + helperName; result.accepted = true; }
+        else if (!overflow && reply == "ALREADY_AWAKE") { message = serverName + " is already reachable"; result.accepted = true; }
         else message = "Unexpected reply; wake unconfirmed";
     } while (false);
     if (channel) ssh_channel_free(channel);
     if (key) ssh_key_free(key);
     if (connected) ssh_disconnect(session);
     if (session) ssh_free(session);
-    snprintf(result.message, sizeof(result.message), "%s", message);
+    snprintf(result.message, sizeof(result.message), "%s", message.c_str());
     xQueueSend(results, &result, portMAX_DELAY);
     vTaskDelete(nullptr);
 }
@@ -740,23 +1467,624 @@ static void watchdogProbeTask(void *) {
     xQueueSend(results, &result, portMAX_DELAY); vTaskDelete(nullptr);
 }
 
+// ============================================================================
+// Menu UI (Bruce-style lists: ;/. move, ENTER open, ` or DEL back)
+// ============================================================================
+enum class Screen { Main, Wifi, WifiStatus, NetDetail, Settings, Connections, Display, Security, About };
+struct MenuItem {
+    String label, value;
+    std::function<void()> action;
+};
+static Screen screen = Screen::Main;
+static int menuSelection[9] = {}, menuTop[9] = {};
+static bool fieldEditing = false, fieldNumeric = false;
+static String fieldKey, fieldLabel, fieldInput;
+static String forgetName;      // network awaiting "Forget" confirmation
+static String detailNet;       // network shown on the NetDetail page
+struct SavedNet { String name; int kind; };   // kind: 0 home, 1 travel, 2 hotspot
+static std::vector<SavedNet> savedNets() {
+    std::vector<SavedNet> v;
+    for (int i = 0; i < homeCount; ++i) if (homeEntries[i].ssid[0]) v.push_back({homeEntries[i].ssid, 0});
+    if (!ssid.isEmpty()) v.push_back({ssid, 1});
+    if (!hotspotSsid.isEmpty()) v.push_back({hotspotSsid, 2});
+    return v;
+}
+static int netKind(const String &name) {
+    for (auto &n : savedNets()) if (n.name == name) return n.kind;
+    return -1;
+}
+static String savedPassword(const String &name) {
+    for (int i = 0; i < homeCount; ++i) if (name == homeEntries[i].ssid) return homeEntries[i].password;
+    if (name == ssid) return password;
+    if (name == hotspotSsid) return hotspotPassword;
+    return "";
+}
+static bool saveHomeList();
+// Remove a saved network of any kind. Returns false (and restores) on a storage failure.
+static bool forgetNet(const String &name) {
+    int kind = netKind(name);
+    if (kind == 0) {
+        HomeEntry saved[MAX_HOME_ENTRIES]; memcpy(saved, homeEntries, sizeof(homeEntries)); int savedCount = homeCount;
+        int index = -1;
+        for (int i = 0; i < homeCount; ++i) if (name == homeEntries[i].ssid) index = i;
+        if (index < 0) return false;
+        for (int i = index; i < homeCount - 1; ++i) homeEntries[i] = homeEntries[i + 1];
+        homeEntries[homeCount - 1] = HomeEntry(); --homeCount;
+        if (!saveHomeList()) { memcpy(homeEntries, saved, sizeof(homeEntries)); homeCount = savedCount; return false; }
+    } else if (kind == 1 || kind == 2) {
+        const char *nameKey = kind == 1 ? "wifi_ssid" : "hotspot_wifi_ssid";
+        const char *passKey = kind == 1 ? "wifi_password" : "hotspot_wifi_password";
+        String oldName = configDoc[nameKey] | "", oldPass = configDoc[passKey] | "";
+        configDoc[nameKey] = ""; configDoc[passKey] = "";
+        if (!vault.save(configDoc)) { configDoc[nameKey] = oldName; configDoc[passKey] = oldPass; return false; }
+        if (kind == 1) { ssid = ""; password = ""; } else { hotspotSsid = ""; hotspotPassword = ""; }
+    } else return false;
+    setNetOff(name, false);
+    if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == name) WiFi.disconnect(false, false);
+    configureNetworks(); picker.request();
+    return true;
+}
+static uint8_t brightnessLevel = 0, dimSetting = 0;   // indexes into the tables below
+static const uint8_t BRIGHTNESS[] = {255, 170, 100, 45};
+static const char *BRIGHTNESS_NAME[] = {"100%", "66%", "40%", "18%"};
+static const uint32_t DIM_MS[] = {0, 30000, 60000, 300000};
+static const char *DIM_NAME[] = {"Never", "30 s", "1 min", "5 min"};
+static uint32_t lastActivity = 0;
+static uint8_t lockSetting = 2;   // index into LOCK_MS
+static const uint32_t LOCK_MS[] = {0, 300000, 600000, 1800000};
+static const char *LOCK_NAME[] = {"Never", "5 min", "10 min", "30 min"};
+static bool screenAsleep = false;
+
+static const char *screenTitle(Screen s) {
+    switch (s) {
+    case Screen::Main: return APP_NAME;
+    case Screen::Wifi: return "Wi-Fi";
+    case Screen::WifiStatus: return "Wi-Fi status";
+    case Screen::NetDetail: {
+        static String title;
+        title = detailNet.length() > 16 ? detailNet.substring(0, 15) + "~" : detailNet;
+        return title.c_str();
+    }
+    case Screen::Settings: return "Settings";
+    case Screen::Connections: return "Connections";
+    case Screen::Display: return "Display";
+    case Screen::Security: return "Security";
+    case Screen::About: return "About";
+    }
+    return APP_NAME;
+}
+static Screen parentOf(Screen s) {
+    switch (s) {
+    case Screen::WifiStatus: case Screen::NetDetail: return Screen::Wifi;
+    case Screen::Wifi:
+    case Screen::Connections: case Screen::Display: case Screen::Security: case Screen::About: return Screen::Settings;
+    default: return Screen::Main;
+    }
+}
+static bool denseScreen(Screen s) { return s == Screen::Connections; }
+
+static void saveUiPrefs() {
+    Preferences p;
+    if (p.begin("wake_ui", false)) {
+        p.putUChar("bri", brightnessLevel); p.putUChar("dim", dimSetting); p.putUChar("lock", lockSetting); p.end();
+    }
+}
+static void loadUiPrefs() {
+    Preferences p;
+    if (p.begin("wake_ui", true)) {
+        brightnessLevel = p.getUChar("bri", 0) % 4; dimSetting = p.getUChar("dim", 0) % 4;
+        lockSetting = p.getUChar("lock", 2) % 4; p.end();
+    }
+    M5Cardputer.Display.setBrightness(BRIGHTNESS[brightnessLevel]);
+}
+
+// Save one config field; loadConfig() re-validates and the old value returns on failure.
+static bool saveConfigField(const String &key, const String &value, bool numeric) {
+    // Without the vault, loadConfig() re-reads wake.json and would drop the change.
+    if (!vault.unlocked) { status = "Encrypt storage to change settings"; return false; }
+    JsonDocument old; old.set(configDoc);
+    if (numeric) configDoc[key] = value.toInt(); else configDoc[key] = value;
+    if (!loadConfig()) { String why = status; configDoc.set(old); loadConfig(); status = why; return false; }
+    if (vault.unlocked && !vault.save(configDoc)) { configDoc.set(old); loadConfig(); status = "Storage write failed"; return false; }
+    status = vault.unlocked ? "Saved" : "Changed for this session";
+    return true;
+}
+
+static bool saveHomeList() {
+    JsonArray list = configDoc["home_entries"].to<JsonArray>();
+    configDoc.remove("home_wifi_ssid"); configDoc.remove("home_wifi_password");
+    for (int i = 0; i < homeCount; ++i) {
+        if (!homeEntries[i].ssid[0]) continue;
+        JsonObject entry = list.add<JsonObject>();
+        entry["ssid"] = homeEntries[i].ssid; entry["password"] = homeEntries[i].password;
+    }
+    return !vault.unlocked || vault.save(configDoc);
+}
+
+static void startWifiEdit(bool hotspot) {
+    Serial.printf("wifi: editing %s network\n", hotspot ? "hotspot" : "travel");
+    homeNetworkRequested = false;
+    editingHome = false; editingHotspot = hotspot;
+    wifiEdit = WifiEdit::Ssid;
+    wifiInput = hotspot ? hotspotSsid : ssid;
+}
+
+static void startScan() {
+    scanForHotspot = false;
+    scanState = ScanState::Scanning;
+    lastAttempt = millis() - 10000;
+    status = "Scanning nearby Wi-Fi...";
+}
+
+static void startWake(bool thenSsh) {
+    bool connected = WiFi.status() == WL_CONNECTED;
+    if (!connected) status = "Wi-Fi offline";
+    else if (!watchdogSelected && (host.isEmpty() || privateKey.isEmpty())) status = "No wake key or host";
+    else if (!backupRoute.usable(vpnWanted(), atHome())) status = "Away VPN not ready yet";
+    else if (thenSsh && (!terminalPin.startsWith("SHA256:") || terminalPin.length() != 50)) status = "Set terminal fingerprint first";
+    else {
+        connectAfterWake = thenSsh;
+        watchdogActiveHost = atHome() || vpnWanted() ? watchdogClient.homeHost : watchdogClient.awayHost;
+        terminalActiveHost = atHome() || vpnWanted() || watchdogSelected ? terminalHost : terminalAwayHost;
+        confirming = true; confirmAt = millis();
+        status = thenSsh ? "Wake " + serverName + ", then SSH?" : "Wake " + serverName + "?";
+    }
+}
+
+static void startSsh() {
+    if (WiFi.status() != WL_CONNECTED) status = "Wi-Fi offline";
+    else if (!backupRoute.usable(vpnWanted(), atHome())) status = "Away VPN not ready yet";
+    else if (!terminalPin.startsWith("SHA256:") || terminalPin.length() != 50) status = "Set terminal fingerprint first";
+    else {
+        watchdogActiveHost = atHome() || vpnWanted() ? watchdogClient.homeHost : watchdogClient.awayHost;
+        terminalActiveHost = atHome() || vpnWanted() || watchdogSelected ? terminalHost : terminalAwayHost;
+        terminalInput = terminalUser;
+        terminalMode = TerminalMode::Username;
+    }
+}
+
+static void editField(const char *key, const String &label, bool numeric) {
+    fieldKey = key; fieldLabel = label; fieldNumeric = numeric;
+    JsonVariantConst v = configDoc[key];
+    fieldInput = v.isNull() ? String() : v.as<String>();
+    if (String(key) == "jump_user" && fieldInput.isEmpty()) fieldInput = jumpUser;
+    fieldEditing = true;
+}
+
+static String shortFingerprint(const String &fp) {
+    return fp.length() > 20 ? fp.substring(7, 19) + "..." : (fp.isEmpty() ? String("not set") : fp);
+}
+
+static std::vector<MenuItem> buildMenu() {
+    std::vector<MenuItem> m;
+    const bool online = WiFi.status() == WL_CONNECTED;
+    switch (screen) {
+    case Screen::Main:
+        // Order must match CAROUSEL_ICON below.
+        m.push_back({"Wake", "Wake " + serverName + " via " + helperName + " (W)", [] { startWake(false); }});
+        m.push_back({"Wake+SSH", "Wake, wait, then SSH (A)", [] { startWake(true); }});
+        m.push_back({"SSH", "Terminal to " + serverName + " (S)", [] { startSsh(); }});
+        m.push_back({"Settings", online ? "Wi-Fi: " + WiFi.SSID() : String("Wi-Fi offline"), [] { screen = Screen::Settings; }});
+        if (vault.unlocked) m.push_back({"Lock", "Restart; PIN needed (L)", [] {
+            status = "Locking; PIN needed"; draw(); delay(100); ESP.restart(); }});
+        break;
+    case Screen::Wifi:
+        m.push_back({"Status", online ? WiFi.SSID() : String("offline"), [] { screen = Screen::WifiStatus; }});
+        for (auto &n : savedNets()) {
+            bool current = online && WiFi.SSID() == n.name;
+            String value = current ? String("connected") : netOff(n.name) ? String("off") : String("on");
+            String name = n.name;
+            m.push_back({name, value, [name] { detailNet = name; menuSelection[int(Screen::NetDetail)] = 0; screen = Screen::NetDetail; }});
+        }
+        m.push_back({"Scan & join", "", [] { startScan(); }});
+        if (hotspotSsid.isEmpty()) m.push_back({"+ Add phone hotspot", "", [] {
+            startScan(); scanForHotspot = true; status = "Scanning for your hotspot (2.4 GHz)..."; }});
+        if (ssid.isEmpty()) m.push_back({"+ Add travel router", "", [] { startWifiEdit(false); }});
+        m.push_back({"Home only", homeNetworkRequested ? "On" : "Off", [] {
+            homeNetworkRequested = !homeNetworkRequested; picker.request();
+            status = homeNetworkRequested ? "Only Home networks" : "All saved networks"; }});
+        m.push_back({"Reconnect", "", [] { WiFi.disconnect(false, false); picker.request(); status = "Reconnecting..."; }});
+        break;
+    case Screen::NetDetail: {
+        const String name = detailNet;
+        int kind = netKind(name);
+        if (kind < 0) break;
+        static const char *KIND[] = {"Home", "Travel router", "Phone hotspot"};
+        bool current = online && WiFi.SSID() == name;
+        bool off = netOff(name);
+        m.push_back({current ? "Turn off" : "Connect now", current ? String("connected") : String(""), [name, current] {
+            if (current) {
+                setNetOff(name, true); configureNetworks();
+                WiFi.disconnect(false, false); picker.request();
+                Serial.printf("wifi: '%s' turned off\n", name.c_str());
+                status = name + " off; joining another network";
+                return;
+            }
+            if (netOff(name)) { setNetOff(name, false); configureNetworks(); }
+            homeNetworkRequested = false; picker.prefer(name); status = "Joining " + name + "...";
+        }});
+        m.push_back({"Auto-join", off ? "Off" : "On", [name, off] {
+            setNetOff(name, !off); configureNetworks();
+            Serial.printf("wifi: '%s' auto-join %s\n", name.c_str(), off ? "on" : "off");
+            if (!off && WiFi.status() == WL_CONNECTED && WiFi.SSID() == name) { WiFi.disconnect(false, false); picker.request(); }
+            status = name + (off ? " on" : " off");
+        }});
+        m.push_back({"Password", "change", [name, kind] {
+            nextSsid = name; editingHome = kind == 0; editingHotspot = kind == 2;
+            wifiInput = ""; wifiEdit = WifiEdit::Password; status = "";
+        }});
+        m.push_back({"Forget", "", [name] { forgetName = name; }});
+        m.push_back({"Type", KIND[kind], nullptr});
+        break;
+    }
+    case Screen::Settings: {
+        int route = terminalRoute == "direct" ? 1 : terminalRoute == "jump" ? 2 : 0;
+        String routeName = route == 1 ? String("Direct") : route == 2 ? "Via " + helperName : String("Auto");
+        m.push_back({"Wi-Fi", online ? WiFi.SSID() : String("offline"), [] { screen = Screen::Wifi; }});
+        m.push_back({"SSH route", routeName, [route] {
+            static const char *ROUTE_KEY[] = {"auto", "direct", "jump"};
+            saveConfigField("terminal_route", ROUTE_KEY[(route + 1) % 3], false); }});
+        if (watchdogClient.configured)
+            m.push_back({"Wake via", watchdogSelected ? String("Watchdog") : helperName, [] {
+                configDoc["watchdog_bridge_enabled"] = !watchdogSelected;
+                if (!vault.unlocked || vault.save(configDoc)) watchdogSelected = !watchdogSelected;
+                else { configDoc["watchdog_bridge_enabled"] = watchdogSelected; status = "Route save failed"; } }});
+        m.push_back({"Connections", "", [] { screen = Screen::Connections; }});
+        m.push_back({"Display", "", [] { screen = Screen::Display; }});
+        m.push_back({"Security", vault.unlocked ? "PIN" : "off", [] { screen = Screen::Security; }});
+        m.push_back({"About", APP_VERSION, [] { screen = Screen::About; }});
+        break;
+    }
+    case Screen::Connections:
+        m.push_back({"Server name", serverName, [] { editField("server_name", "Name of the machine to wake", false); }});
+        m.push_back({"Helper name", helperName, [] { editField("helper_name", "Name of the always-on helper", false); }});
+        m.push_back({helperName + " home", homeHost, [] { editField("home_ssh_host", helperName + " address at home", false); }});
+        m.push_back({helperName + " away", host, [] { editField("ssh_host", helperName + " address away (VPN)", false); }});
+        m.push_back({helperName + " port", String(port), [] { editField("ssh_port", helperName + " SSH port", true); }});
+        m.push_back({"Wake user", user, [] { editField("ssh_user", "Wake account on " + helperName, false); }});
+        m.push_back({"Jump user", jumpUser, [] { editField("jump_user", "Jump account on " + helperName, false); }});
+        m.push_back({serverName + " home", terminalHost, [] { editField("terminal_host", serverName + " address at home", false); }});
+        m.push_back({serverName + " away", terminalAwayHost, [] { editField("terminal_away_host", serverName + " address away (VPN)", false); }});
+        m.push_back({serverName + " port", String(terminalPort), [] { editField("terminal_port", serverName + " SSH port", true); }});
+        m.push_back({"SSH user", terminalUser.isEmpty() ? String("ask") : terminalUser, [] { editField("terminal_user", serverName + " user name", false); }});
+        m.push_back({helperName + " key", shortFingerprint(fingerprint), [] { status = "Fingerprints: edit wake.json"; }});
+        m.push_back({serverName + " key", shortFingerprint(terminalPin), [] { status = "Fingerprints: edit wake.json"; }});
+        break;
+    case Screen::Display:
+        m.push_back({"Rotation", rotation == 0 ? "Normal" : "Flipped", [] { toggleRotation(); }});
+        m.push_back({"Brightness", BRIGHTNESS_NAME[brightnessLevel], [] {
+            brightnessLevel = (brightnessLevel + 1) % 4;
+            M5Cardputer.Display.setBrightness(BRIGHTNESS[brightnessLevel]); saveUiPrefs(); }});
+        m.push_back({"Screen off", DIM_NAME[dimSetting], [] { dimSetting = (dimSetting + 1) % 4; saveUiPrefs(); }});
+        break;
+    case Screen::Security:
+        if (vault.unlocked) {
+            m.push_back({"Auto-lock", LOCK_NAME[lockSetting], [] { lockSetting = (lockSetting + 1) % 4; saveUiPrefs(); }});
+            m.push_back({"Change PIN", "", [] {
+                changingPin = true; clearPassword(vaultInput); vaultMode = VaultMode::CheckPin; status = ""; }});
+            m.push_back({"New recovery code", "", [] {
+                if (vault.newRecovery(recoveryCode)) { rotatingRecovery = true; clearPassword(vaultInput); vaultMode = VaultMode::ShowRecovery; status = ""; }
+                else status = "Could not create code"; }});
+            m.push_back({"SD backup", "K", [] {
+                status = backupVaultToSd() ? "Encrypted SD backup saved" : "Backup failed; check SD card"; }});
+            m.push_back({"Lock & restart", "L", [] {
+                status = "Locking; PIN needed"; draw(); delay(100); ESP.restart(); }});
+        } else {
+            m.push_back({"Encrypt storage", "E", [] {
+                clearPassword(vaultInput); clearPassword(vaultNewPin);
+                vaultFromSdPlaintext = true; beginFreshVault(); }});
+        }
+        if (BackupRoute::compiled())
+            m.push_back({"Away VPN", !backupRoute.configured ? String("not set up") : awayVpnAuto ? String("Auto") : String("Off"), [] {
+                if (!backupRoute.configured) { status = "Add backup_wg to the vault first"; return; }
+                saveConfigField("away_vpn", awayVpnAuto ? "off" : "auto", false);
+                status = awayVpnAuto ? "VPN on hotspot/unknown Wi-Fi" : "Away VPN off (restart to drop)"; }});
+        break;
+    case Screen::WifiStatus: case Screen::About: break;
+    }
+    return m;
+}
+
+static std::vector<String> infoLines() {
+    std::vector<String> l;
+    const bool online = WiFi.status() == WL_CONNECTED;
+    if (screen == Screen::WifiStatus) {
+        l.push_back(online ? "Network  " + WiFi.SSID() : String("Network  offline"));
+        if (online) {
+            l.push_back("Type     " + String(atHome() ? "Home" : WiFi.SSID() == hotspotSsid ? "Hotspot" : "Travel"));
+            l.push_back("Address  " + WiFi.localIP().toString());
+            l.push_back("Gateway  " + WiFi.gatewayIP().toString());
+            l.push_back("Signal   " + String(WiFi.RSSI()) + " dBm");
+            l.push_back("Channel  " + String(WiFi.channel()));
+            l.push_back("AP       " + WiFi.BSSIDstr());
+        }
+        l.push_back("Mode     " + String(homeNetworkRequested ? "Home only" : "All saved"));
+    } else {
+        l.push_back(String(APP_NAME) + " " + APP_VERSION);
+        l.push_back("Storage  " + String(vault.unlocked ? "encrypted (PIN)" : "SD card (plain)"));
+        l.push_back("Wake     " + (watchdogSelected ? String("watchdog bridge") : helperName) + (privateKey.isEmpty() ? " (no key)" : ""));
+        l.push_back("SSH key  " + String(terminalKey.isEmpty() ? "none" : "set") + ", route " + terminalRoute);
+        l.push_back("Address  " + (online ? WiFi.localIP().toString() : String("offline")));
+        l.push_back("Memory   " + String(ESP.getFreeHeap() / 1024) + " KB free");
+        l.push_back("Uptime   " + String(millis() / 60000) + " min");
+        int battery = M5Cardputer.Power.getBatteryLevel();
+        if (battery >= 0 && battery <= 100) l.push_back("Battery  " + String(battery) + "%");
+    }
+    return l;
+}
+
+static constexpr uint16_t UI_ACCENT = 0x04DF, UI_HEADER = 0x10A2, UI_SELECT = 0x0B2F;
+
+static void drawHeader(const String &title) {
+    auto &d = M5Cardputer.Display;
+    d.fillRect(0, 0, d.width(), 14, UI_HEADER);
+    d.setTextSize(1); d.setTextColor(WHITE, UI_HEADER);
+    d.setCursor(4, 3); d.print(title);
+    String right = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("no Wi-Fi");
+    if (vault.unlocked) right = "* " + right;
+    d.setTextColor(WiFi.status() == WL_CONNECTED ? GREEN : ORANGE, UI_HEADER);
+    d.setCursor(d.width() - 4 - d.textWidth(right), 3); d.print(right);
+    d.setTextColor(WHITE, BLACK);
+}
+
+static void drawFooter(const String &text, uint16_t colour) {
+    auto &d = M5Cardputer.Display;
+    d.fillRect(0, d.height() - 11, d.width(), 11, BLACK);
+    d.drawFastHLine(0, d.height() - 12, d.width(), UI_HEADER);
+    d.setTextSize(1); d.setTextColor(colour, BLACK);
+    d.setCursor(3, d.height() - 9);
+    d.print(text.length() > 39 ? text.substring(0, 39) : text);
+}
+
+// ---- Carousel icons (simple vector drawings, scale with r) --------------------
+enum class Icon { Wake, WakeSsh, Ssh, Settings, Lock };
+static const Icon CAROUSEL_ICON[] = {Icon::Wake, Icon::WakeSsh, Icon::Ssh, Icon::Settings, Icon::Lock};
+static const uint16_t CAROUSEL_COLOUR[] = {0x07E8, 0x07FF, 0x04DF, 0xC618, 0xFD20};
+
+static void drawPower(int cx, int cy, int r, uint16_t c) {
+    auto &d = M5Cardputer.Display;
+    int t = r / 5 + 1;
+    d.fillArc(cx, cy, r - t, r, 300, 360, c);
+    d.fillArc(cx, cy, r - t, r, 0, 240, c);
+    d.fillRoundRect(cx - t / 2 - 1, cy - r - 2, t + 2, r + 2, 2, c);
+}
+static void drawIcon(Icon icon, int cx, int cy, int r, uint16_t c) {
+    auto &d = M5Cardputer.Display;
+    switch (icon) {
+    case Icon::Wake:
+        drawPower(cx, cy, r, c);
+        break;
+    case Icon::WakeSsh: {
+        drawPower(cx - r / 3, cy, r * 2 / 3, c);
+        int x = cx + r / 2, h = r / 2, t = r / 6 + 1;
+        d.fillTriangle(x, cy - h, x + h, cy, x, cy + h, c);
+        d.fillTriangle(x, cy - h + t * 2, x + h - t * 2, cy, x, cy + h - t * 2, BLACK);
+        break;
+    }
+    case Icon::Ssh: {
+        int w = r * 2, h = r * 3 / 2, x = cx - r, y = cy - h / 2, t = r / 8 + 1;
+        d.fillRoundRect(x, y, w, h, 4, c);
+        d.fillRoundRect(x + t, y + t + r / 4, w - 2 * t, h - 2 * t - r / 4, 2, BLACK);
+        int px = x + r / 3, py = cy + r / 8, s = r / 3;
+        d.fillTriangle(px, py - s, px + s, py, px, py + s, c);
+        d.fillTriangle(px, py - s + t * 2, px + s - t * 2, py, px, py + s - t * 2, BLACK);
+        d.fillRect(px + s + 2, py + s - t, s, t, c);
+        break;
+    }
+    case Icon::Settings: {
+        for (int k = 0; k < 8; ++k) {
+            float a = k * PI / 4;
+            d.fillCircle(cx + cosf(a) * r * 0.8f, cy + sinf(a) * r * 0.8f, r / 4, c);
+        }
+        d.fillCircle(cx, cy, r * 3 / 4, c);
+        d.fillCircle(cx, cy, r / 3, BLACK);
+        break;
+    }
+    case Icon::Lock: {
+        int w = r * 3 / 2, h = r, x = cx - w / 2, y = cy - r / 6, t = r / 5 + 1;
+        d.fillArc(cx, y, r / 2 - t, r / 2, 180, 360, c);
+        d.fillRect(cx - r / 2, y - 1, t, 3, c); d.fillRect(cx + r / 2 - t, y - 1, t, 3, c);
+        d.fillRoundRect(x, y, w, h, 4, c);
+        d.fillCircle(cx, y + h / 2 - 2, t, BLACK);
+        d.fillRect(cx - t / 3, y + h / 2 - 2, t * 2 / 3 + 1, h / 3, BLACK);
+        break;
+    }
+    }
+}
+
+static void drawCarousel(const std::vector<MenuItem> &items, int sel) {
+    auto &d = M5Cardputer.Display;
+    const int n = items.size(), cx = d.width() / 2, cy = 52;
+    if (!n) return;
+    // Neighbours: small and dim either side; the selection large in the centre.
+    auto at = [&](int offset) { return ((sel + offset) % n + n) % n; };
+    drawIcon(CAROUSEL_ICON[at(-1)], 38, cy, 13, 0x4208);
+    drawIcon(CAROUSEL_ICON[at(1)], d.width() - 38, cy, 13, 0x4208);
+    drawIcon(CAROUSEL_ICON[sel], cx, cy, 28, CAROUSEL_COLOUR[sel]);
+    d.fillTriangle(6, cy, 13, cy - 7, 13, cy + 7, 0x7BEF);
+    d.fillTriangle(d.width() - 6, cy, d.width() - 13, cy - 7, d.width() - 13, cy + 7, 0x7BEF);
+    d.setTextSize(2); d.setTextColor(WHITE, BLACK);
+    d.setCursor(cx - d.textWidth(items[sel].label) / 2, 88); d.print(items[sel].label);
+    d.setTextSize(1); d.setTextColor(0x7BEF, BLACK);
+    const String &hint = items[sel].value;
+    d.setCursor(cx - d.textWidth(hint) / 2, 106); d.print(hint);
+    for (int i = 0; i < n; ++i)   // page dots
+        d.fillCircle(cx - (n - 1) * 5 + i * 10, 117, i == sel ? 3 : 2, i == sel ? CAROUSEL_COLOUR[sel] : 0x4208);
+}
+
+// Boot splash: power symbol inside a terminal frame, the LabLink mark.
+static void drawSplash() {
+    auto &d = M5Cardputer.Display;
+    d.fillScreen(BLACK);
+    const int cx = d.width() / 2, cy = 50;
+    d.fillRoundRect(cx - 34, cy - 30, 68, 60, 10, 0x04DF);
+    d.fillRoundRect(cx - 30, cy - 20, 60, 46, 6, BLACK);
+    for (int i = 0; i < 3; ++i) d.fillCircle(cx - 24 + i * 7, cy - 25, 2, BLACK);
+    drawPower(cx, cy + 4, 15, 0x07E8);
+    d.setTextSize(2); d.setTextColor(WHITE, BLACK);
+    d.setCursor(cx - d.textWidth(APP_NAME) / 2, 92); d.print(APP_NAME);
+    d.setTextSize(1); d.setTextColor(0x7BEF, BLACK);
+    String sub = String("wake + ssh  v") + APP_VERSION;
+    d.setCursor(cx - d.textWidth(sub) / 2, 112); d.print(sub);
+}
+
+static void drawMenu() {
+    auto &d = M5Cardputer.Display;
+    drawHeader(screenTitle(screen));
+    const int top = 16, bottom = d.height() - 13;
+    if (fieldEditing) {
+        d.setCursor(4, top + 4); d.setTextSize(1); d.setTextColor(YELLOW); d.print(fieldLabel);
+        d.setCursor(4, top + 20); d.setTextSize(2); d.setTextColor(WHITE); d.print(fieldInput); d.print('_');
+        drawFooter("ENTER save  ` cancel  DEL erase", CYAN);
+        return;
+    }
+    if (!forgetName.isEmpty()) {
+        d.setCursor(4, top + 8); d.setTextSize(2); d.setTextColor(WHITE);
+        d.println("Forget"); d.setCursor(4, d.getCursorY()); d.setTextColor(YELLOW); d.println(forgetName);
+        drawFooter("ENTER forget   any other key: keep", CYAN);
+        return;
+    }
+    if (screen == Screen::WifiStatus || screen == Screen::About) {
+        d.setTextSize(1); d.setTextColor(WHITE);
+        int y = top + 2;
+        for (auto &line : infoLines()) { d.setCursor(4, y); d.print(line); y += 11; }
+        drawFooter("` back", CYAN);
+        return;
+    }
+    auto items = buildMenu();
+    if (screen == Screen::Main) {
+        int &sel = menuSelection[0];
+        if (sel >= int(items.size())) sel = 0;
+        drawCarousel(items, sel);
+        String foot = status; uint16_t colour = YELLOW;
+        if (confirming) { foot = status + " ENTER=yes"; colour = ORANGE; }
+        else if (busy) colour = CYAN;
+        else if (foot.isEmpty() || foot == "Starting") { foot = ", / left right   ENTER select"; colour = 0x7BEF; }
+        drawFooter(foot, colour);
+        return;
+    }
+    const bool dense = denseScreen(screen);
+    const int rowH = dense ? 12 : 21, visible = (bottom - top) / rowH;
+    int &sel = menuSelection[int(screen)], &first = menuTop[int(screen)];
+    if (items.empty()) sel = 0; else if (sel >= int(items.size())) sel = items.size() - 1;
+    if (sel < first) first = sel;
+    if (sel >= first + visible) first = sel - visible + 1;
+    for (int row = 0; row < visible && first + row < int(items.size()); ++row) {
+        const auto &item = items[first + row];
+        const int y = top + row * rowH;
+        const bool chosen = first + row == sel;
+        const uint16_t bg = chosen ? UI_SELECT : BLACK;
+        if (chosen) d.fillRoundRect(2, y, d.width() - 4, rowH - 2, 4, bg);
+        d.setTextSize(dense ? 1 : 2); d.setTextColor(chosen ? WHITE : 0xC618, bg);
+        d.setCursor(8, y + (dense ? 2 : 3)); d.print(item.label);
+        if (!item.value.isEmpty()) {
+            d.setTextSize(1); d.setTextColor(chosen ? UI_ACCENT : 0x7BEF, bg);
+            String v = item.value.length() > 18 ? item.value.substring(0, 17) + "~" : item.value;
+            d.setCursor(d.width() - 8 - d.textWidth(v), y + (dense ? 2 : 7)); d.print(v);
+        }
+    }
+    if (first > 0) d.fillTriangle(d.width() - 8, top + 1, d.width() - 12, top + 5, d.width() - 4, top + 5, 0x7BEF);
+    if (first + visible < int(items.size())) d.fillTriangle(d.width() - 8, bottom - 1, d.width() - 12, bottom - 5, d.width() - 4, bottom - 5, 0x7BEF);
+    String foot = status;
+    uint16_t colour = YELLOW;
+    if (confirming) { foot = status + " ENTER=yes"; colour = ORANGE; }
+    else if (busy) colour = CYAN;
+    else if (foot.isEmpty() || foot == "Starting") { foot = screen == Screen::Main ? "W wake  A wake+SSH  S SSH  H Wi-Fi" : "; up  . down  ENTER open  ` back"; colour = 0x7BEF; }
+    drawFooter(foot, colour);
+}
+
+static void menuKeys(const Keyboard_Class::KeysState &keys) {
+    if (fieldEditing) {
+        for (char c : keys.word) {
+            if (c == '`' && !keys.fn) { fieldEditing = false; status = "Unchanged"; return; }
+            if (c >= 32 && c <= 126 && fieldInput.length() < 64 && (!fieldNumeric || (c >= '0' && c <= '9'))) fieldInput += c;
+        }
+        if (erasePressed(keys) && !fieldInput.isEmpty()) fieldInput.remove(fieldInput.length() - 1);
+        if (keys.enter) { fieldEditing = false; fieldInput.trim(); saveConfigField(fieldKey, fieldInput, fieldNumeric); }
+        return;
+    }
+    if (!forgetName.isEmpty()) {
+        String name = forgetName; forgetName = "";
+        if (!keys.enter) { status = "Kept"; return; }
+        if (!forgetNet(name)) { status = "Storage write failed"; return; }
+        Serial.printf("wifi: forgot '%s'\n", name.c_str());
+        screen = Screen::Wifi; status = "Forgot " + name;
+        return;
+    }
+    auto items = buildMenu();
+    int &sel = menuSelection[int(screen)];
+    const bool info = screen == Screen::WifiStatus || screen == Screen::About;
+    if (screen == Screen::Main && !items.empty()) {
+        for (char c : pressedChars(keys)) {
+            if (c == ',' || c == ';') { sel = (sel + items.size() - 1) % items.size(); return; }
+            if (c == '/' || c == '.') { sel = (sel + 1) % items.size(); return; }
+        }
+    }
+    for (char c : pressedChars(keys)) {
+        // Arrows: ; up, . down, , back, / open (with or without Fn).
+        if (c == ';') { if (!items.empty()) sel = (sel + items.size() - 1) % items.size(); return; }
+        if (c == '.') { if (!items.empty()) sel = (sel + 1) % items.size(); return; }
+        if (c == '`' || c == ',') { if (screen != Screen::Main) screen = parentOf(screen); status = ""; return; }
+        if (c == '/') { if (!info && sel < int(items.size()) && items[sel].action) { status = ""; items[sel].action(); } return; }
+        if (keys.fn) continue;
+        switch (c) {
+        case 'w': case 'W': startWake(false); return;
+        case 'a': case 'A': startWake(true); return;
+        case 's': case 'S': startSsh(); return;
+        case 'h': case 'H': startScan(); return;
+        case 'r': case 'R': toggleRotation(); return;
+        case 'k': case 'K': if (vault.unlocked) status = backupVaultToSd() ? "Encrypted SD backup saved" : "Backup failed; check SD card"; return;
+        case 'l': case 'L': if (vault.unlocked) { status = "Locking; PIN needed"; draw(); delay(100); ESP.restart(); } return;
+        case 'e': case 'E': if (!vault.unlocked) { vaultFromSdPlaintext = true; beginFreshVault(); } return;
+        default: break;
+        }
+    }
+    if (erasePressed(keys) && screen != Screen::Main) { screen = parentOf(screen); status = ""; return; }
+    if (keys.enter) {
+        if (info) { screen = parentOf(screen); return; }
+        if (sel < int(items.size()) && items[sel].action) { status = ""; items[sel].action(); }
+    }
+}
+
 void setup() {
-    M5Cardputer.begin(true);
+    auto cfg = M5.config();
+    M5Cardputer.begin(cfg, true);
+    Serial.begin(115200);
+    Serial.println("cardputer_wake: boot");
     if (esp_reset_reason() != ESP_RST_SW || backupMagic != 0x43505747 || backupRequested > 1 ||
         !BackupRoute::compiled()) backupRequested = 0;
     backupMagic = 0x43505747;
-    M5Cardputer.Display.setRotation(1);
+    Serial.printf("cardputer_wake: reset reason %d\n", int(esp_reset_reason()));
+    {
+        esp_reset_reason_t why = esp_reset_reason();
+        bool crashed = why == ESP_RST_PANIC || why == ESP_RST_INT_WDT || why == ESP_RST_TASK_WDT || why == ESP_RST_WDT;
+        if (crashed && vpnBreadcrumb[0] && strnlen(vpnBreadcrumb, sizeof(vpnBreadcrumb)) < sizeof(vpnBreadcrumb))
+            Serial.printf("cardputer_wake: crashed after vpn step '%s'\n", vpnBreadcrumb);
+        vpnBreadcrumb[0] = 0;
+    }
+    loadRotation();
+    M5Cardputer.Display.setRotation(rotation);
+    loadUiPrefs();
+    drawSplash();
+    delay(900);
+    lastActivity = millis();
+    Serial.printf("cardputer_wake: board %d, display %dx%d, rotation %d\n", int(M5.getBoard()),
+        int(M5Cardputer.Display.width()), int(M5Cardputer.Display.height()), int(rotation));
     results = xQueueCreate(1, sizeof(Result));
     if (!results) { status = "Not enough memory"; draw(); return; }
+#if !defined(CARDPUTER_DISABLE_VAULT)
     if (vault.exists()) {
-        vaultMode = VaultMode::Unlock; status = "Encrypted credentials stay locked"; draw(); return;
+        vaultMode = vault.isLegacy() ? VaultMode::Legacy : vault.hasPin() ? VaultMode::Unlock : VaultMode::Recovery;
+        status = vaultMode == VaultMode::Recovery ? "PIN erased; enter recovery code" : "";
+        draw(); return;
     }
+#endif
     SPI.begin(40, 39, 14, 12);
     sdAvailable = SD.begin(12, SPI, 25000000);
+#if !defined(CARDPUTER_DISABLE_VAULT)
     if (sdAvailable && SD.exists("/wake.vault")) {
         File file = SD.open("/wake.vault");
-        if (!file || file.size() < CredentialVault::headerSize + CredentialVault::tagSize ||
-            file.size() > CredentialVault::headerSize + CredentialVault::maxPlaintext + CredentialVault::tagSize) {
+        if (!file || file.size() < 8 + CredentialVault::tagSize || file.size() > CredentialVault::maxBlob) {
             status = "Invalid wake.vault size"; draw(); return;
         }
         importVault.resize(file.size());
@@ -764,17 +2092,52 @@ void setup() {
             importVault.clear(); status = "Cannot read wake.vault"; draw(); return;
         }
         file.close();
-        vaultMode = VaultMode::Unlock; status = "Unlock to import encrypted SD backup"; draw(); return;
+        vaultMode = VaultMode::Import; status = ""; draw(); return;
     }
+#endif
+#if defined(CARDPUTER_DISABLE_VAULT)
+    // Diagnostic mode must remain usable after a factory wipe, even without
+    // wake.json. It initializes an empty network profile so H/R/key logging
+    // can be tested before provisioning SSH credentials.
+    // When the card does hold wake.json (and wake_key.pem), load it so wake
+    // and SSH can be tested in this build too.
+    ready = true;
+    bool configLoaded = loadConfig();
+    if (!configLoaded) Serial.println(String("config not loaded: ") + status);
+    startNetwork();
+    status = configLoaded ? "Debug: wake.json loaded from SD" : "Diag: no SD config; H tests Wi-Fi";
+#else
     ready = loadConfig();
-    if (ready) { vaultMode = VaultMode::NewPassphrase; status = "Create vault; SD originals removed on save"; }
+    if (ready) { vaultFromSdPlaintext = true; beginFreshVault(); }
+#endif
     draw();
 }
 
 void loop() {
     M5Cardputer.update();
+    // isChange() is one-shot (it records the new key count), so read it exactly
+    // once per loop and share the result. Calling it twice swallowed every key.
+    const bool keyEvent = M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed();
+    // Screen off after the chosen idle time; the next key only wakes it.
+    if (keyEvent) {
+        lastActivity = millis();
+        if (screenAsleep) {
+            screenAsleep = false;
+            M5Cardputer.Display.setBrightness(BRIGHTNESS[brightnessLevel]);
+            delay(150); M5Cardputer.update(); return;
+        }
+    } else if (vault.unlocked && LOCK_MS[lockSetting] && !busy && !waitingForSsh &&
+               terminalMode != TerminalMode::Running && millis() - lastActivity > LOCK_MS[lockSetting]) {
+        // Auto-lock: restarting wipes the keys from RAM; the PIN is needed again.
+        Serial.println("vault: auto-lock after idle");
+        ESP.restart();
+    } else if (!screenAsleep && DIM_MS[dimSetting] && terminalMode != TerminalMode::Running &&
+               millis() - lastActivity > DIM_MS[dimSetting]) {
+        screenAsleep = true;
+        M5Cardputer.Display.setBrightness(0);
+    }
     if (vaultMode != VaultMode::Off) {
-        if (M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) {
+        if (keyEvent) {
             vaultKeys(M5Cardputer.Keyboard.keysState()); draw();
         }
         delay(20); return;
@@ -786,6 +2149,7 @@ void loop() {
         for (int i = 0; i < 16 && terminalRx && xQueueReceive(terminalRx, &output, 0) == pdTRUE; ++i) {
             for (size_t j = 0; j < output.length; ++j) terminalScreen.put(output.text[j]);
             if (output.done) terminalMode = TerminalMode::Closed;
+            lastActivity = millis();
             changed = true;
         }
         if (terminalScreen.replyLength && terminalConnected.load() &&
@@ -793,7 +2157,7 @@ void loop() {
             for (size_t i = 0; i < terminalScreen.replyLength; ++i) xQueueSend(terminalTx, &terminalScreen.reply[i], 0);
             terminalScreen.replyLength = 0;
         }
-        if (M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) {
+        if (keyEvent) {
             terminalKeys(M5Cardputer.Keyboard.keysState());
             changed = true;
         }
@@ -811,6 +2175,7 @@ void loop() {
                 draw(); return;
             }
         } else {
+        Serial.printf("wake: %s (accepted=%d)\n", result.message, int(result.accepted));
         busy = false; status = result.message;
         if (connectAfterWake && result.accepted) {
             waitingForSsh = busy = true;
@@ -820,18 +2185,56 @@ void loop() {
         connectAfterWake = false; draw();
         }
     }
-    static uint32_t lastAttempt = 0;
+    if (!picker.missed.isEmpty()) {
+        status = picker.missed;
+        picker.missed = ""; draw();
+    }
+    if (ready && !busy && !confirming && wifiEdit == WifiEdit::None && scanState == ScanState::None) {
+        bool before = WiFi.status() == WL_CONNECTED;
+        picker.tick(homeNetworkRequested && homeCount > 0);
+        if (homeNetworkRequested && homeCount == 0) status = "No Home networks saved; press H to scan";
+        else if (!before && WiFi.status() == WL_CONNECTED) status = atHome() ? "Connected to Home Wi-Fi" : "Wi-Fi connected";
+    }
     if (ready && !busy && !confirming && wifiEdit == WifiEdit::None &&
-        WiFi.status() != WL_CONNECTED && millis() - lastAttempt >= 10000) {
-        networks->run(3000);
+        scanState == ScanState::Scanning && !picker.scanning() && millis() - lastAttempt >= 10000) {
+        {
+            // A scan fails while the station is still trying to join a network.
+            picker.pause();
+            if (WiFi.status() != WL_CONNECTED) { WiFi.disconnect(false, false); delay(150); }
+            int foundCount = WiFi.scanNetworks(false);
+            if (foundCount < 0) { WiFi.scanDelete(); delay(300); foundCount = WiFi.scanNetworks(false); }
+            Serial.printf("wifi scan result: %d\n", foundCount);
+            scanCount = 0;
+            for (int i = 0; i < foundCount; ++i) {
+                String found = WiFi.SSID(i);
+                Serial.printf("  '%s' channel %d signal %d security %d\n", found.c_str(),
+                    int(WiFi.channel(i)), int(WiFi.RSSI(i)), int(WiFi.encryptionType(i)));
+                if (found.isEmpty() || found.length() > 32) continue;
+                bool duplicate = false;
+                for (int j = 0; j < scanCount; ++j) if (scanSsids[j] == found) duplicate = true;
+                if (duplicate) continue;
+                if (scanCount < MAX_SCAN) {
+                    memcpy(scanBssid[scanCount], WiFi.BSSID(i), 6);
+                    scanChannel[scanCount] = WiFi.channel(i); scanRssi[scanCount] = WiFi.RSSI(i);
+                    scanSsids[scanCount++] = found;
+                }
+            }
+            WiFi.scanDelete();
+            selectedIndex = 0;
+            scanState = ScanState::ShowList;
+            status = foundCount < 0 ? "Wi-Fi scan failed; H retries" :
+                scanCount ? (scanForHotspot ? "Choose your phone hotspot" : "ENTER joins; * = saved") : "No Wi-Fi networks found";
+            draw();
+            picker.request();
+        }
         lastAttempt = millis();
     }
     static bool wasConnected = false;
     bool connected = WiFi.status() == WL_CONNECTED;
     if (waitingForSsh) {
-        if (M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) {
+        if (keyEvent) {
             const auto &keys = M5Cardputer.Keyboard.keysState();
-            for (char c : keys.word) if (keys.fn && (c == 'q' || c == 'Q')) {
+            for (char c : pressedChars(keys)) if (keys.fn && (c == 'q' || c == 'Q')) {
                 waitingForSsh = busy = false; status = "SSH wait cancelled"; draw(); return;
             }
         }
@@ -856,128 +2259,146 @@ void loop() {
         }
         delay(20); return;
     }
-    backupRoute.tick(backupRequested, connected, atHome());
+    backupRoute.tick(vpnWanted(), connected, atHome());
     static BackupRoute::State previousRouteState = BackupRoute::Idle;
     if (backupRoute.state.load() != previousRouteState) {
-        previousRouteState = backupRoute.state.load(); status = backupRoute.message(); draw();
+        previousRouteState = backupRoute.state.load(); status = backupRoute.message();
+        Serial.printf("vpn: state %s\n", status.c_str()); draw();
     }
     if (connected != wasConnected) { wasConnected = connected; draw(); }
-    if (confirming && millis() - confirmAt > 10000) { confirming = connectAfterWake = false; draw(); }
-    if (ready && !busy && M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) {
+    if (confirming && millis() - confirmAt > 10000) { confirming = connectAfterWake = false; status = ""; draw(); }
+    if (ready && !busy && keyEvent) {
         auto &keys = M5Cardputer.Keyboard.keysState();
+        Serial.print("keys word='");
+        for (char c : keys.word) Serial.print(c);
+        Serial.print("' enter=");
+        Serial.print(keys.enter ? 1 : 0);
+        Serial.print(" del=");
+        Serial.println(erasePressed(keys) ? 1 : 0);
+        if (scanState == ScanState::ShowList) {
+            for (char c : pressedChars(keys)) {
+                if ((keys.fn && (c == 'q' || c == 'Q')) || c == '`') { scanState = ScanState::None; scanForHotspot = false; status = ""; break; }
+                if (keys.fn) continue;
+                // J/K, or the arrow-marked . and ; keys, move the selection.
+                // The extra last row (index scanCount) is "type network name".
+                if (c == 'j' || c == 'J' || c == '.') selectedIndex = (selectedIndex + 1) % (scanCount + 1);
+                else if (c == 'k' || c == 'K' || c == ';') selectedIndex = (selectedIndex + scanCount) % (scanCount + 1);
+                else if (c == 'h' || c == 'H') { scanState = ScanState::Scanning; status = "Scanning..."; lastAttempt = millis() - 10000; }  // keeps scanForHotspot
+            }
+            if (scanState == ScanState::ShowList && keys.enter && selectedIndex == scanCount) {
+                bool hotspotMode = scanForHotspot;
+                scanState = ScanState::None; scanForHotspot = false;
+                Serial.println("wifi: typing a network name");
+                joinAfterSave = false; askHomeAfterPassword = false;
+                if (hotspotMode) startWifiEdit(true);
+                else { editingHome = true; editingHotspot = false; wifiEdit = WifiEdit::Ssid; }
+                wifiInput = ""; status = "";
+            } else if (scanState == ScanState::ShowList && keys.enter && selectedIndex >= 0 && selectedIndex < scanCount) {
+                const int i = selectedIndex;
+                const bool hotspotMode = scanForHotspot;
+                scanState = ScanState::None; scanForHotspot = false;
+                nextSsid = scanSsids[i];
+                memcpy(pendingBssid, scanBssid[i], 6); pendingChannel = scanChannel[i];
+                const int kind = netKind(nextSsid);
+                Serial.printf("wifi: picked '%s' ch %d rssi %d (%s)\n", nextSsid.c_str(), int(pendingChannel),
+                    int(scanRssi[i]), kind >= 0 ? "saved" : "new");
+                if (kind >= 0 && !hotspotMode) {
+                    if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == nextSsid) status = "Already connected to " + nextSsid;
+                    else {
+                        if (netOff(nextSsid)) { setNetOff(nextSsid, false); configureNetworks(); }
+                        homeNetworkRequested = false;
+                        picker.joinNow(nextSsid, savedPassword(nextSsid), pendingBssid, pendingChannel);
+                        status = "Joining " + nextSsid + "...";
+                    }
+                } else {
+                    if (hotspotMode) {
+                        // A network can't be both Home and the hotspot: Home turns the VPN off.
+                        for (int h = 0; h < homeCount; ++h) if (nextSsid == homeEntries[h].ssid) {
+                            for (int j = h; j < homeCount - 1; ++j) homeEntries[j] = homeEntries[j + 1];
+                            homeEntries[--homeCount] = HomeEntry();
+                            saveHomeList(); configureNetworks();
+                            break;
+                        }
+                    }
+                    homeNetworkRequested = false;
+                    editingHome = false; editingHotspot = hotspotMode;
+                    joinAfterSave = true; askHomeAfterPassword = !hotspotMode;
+                    wifiInput = ""; wifiEdit = WifiEdit::Password; status = "";
+                }
+            }
+            draw();
+            delay(20);
+            return;
+        }
         if (wifiEdit != WifiEdit::None) {
             size_t limit = wifiEdit == WifiEdit::Ssid ? 32 : 63;
+            bool cancel = false;
+            for (char c : keys.word) if (c == '`' && !keys.fn) cancel = true;
+            if (cancel) { wifiEdit = WifiEdit::None; wifiInput = ""; pendingPassword = ""; joinAfterSave = askHomeAfterPassword = false; status = "Wi-Fi unchanged"; Serial.println("wifi: entry cancelled"); draw(); return; }
+            if (wifiEdit == WifiEdit::AskHome) {
+                int answer = -1;
+                for (char c : keys.word) { if (c == 'y' || c == 'Y') answer = 1; if (c == 'n' || c == 'N') answer = 0; }
+                if (answer < 0) { draw(); return; }
+                editingHome = answer == 1; editingHotspot = answer == 0;
+                wifiInput = pendingPassword; pendingPassword = "";
+                Serial.printf("wifi: '%s' saved as %s\n", nextSsid.c_str(), editingHome ? "home" : "away");
+                status = "";
+                if (saveWifi()) {
+                    picker.joinNow(nextSsid, wifiInput, pendingBssid, pendingChannel);
+                    status = "Saved; joining " + nextSsid + "...";
+                } else if (status.isEmpty()) status = "Storage write failed; Wi-Fi not saved";
+                wifiInput = ""; wifiEdit = WifiEdit::None; joinAfterSave = false;
+                draw(); return;
+            }
             for (char c : keys.word) {
-                // Note: v/V bridge-selection belongs in the main-menu branch below;
-                // handling it here would corrupt SSID/password input by swallowing
-                // 'v'/'V' characters instead of appending them.
                 if (c >= 32 && c <= 126 && wifiInput.length() < limit) wifiInput += c;
             }
-            if (keys.del && !wifiInput.isEmpty()) wifiInput.remove(wifiInput.length() - 1);
+            if (erasePressed(keys) && !wifiInput.isEmpty()) wifiInput.remove(wifiInput.length() - 1);
             if (keys.enter) {
+                if (wifiEdit == WifiEdit::Password && askHomeAfterPassword) {
+                    askHomeAfterPassword = false;
+                    pendingPassword = wifiInput; wifiInput = "";
+                    wifiEdit = WifiEdit::AskHome;
+                    draw(); return;
+                }
                 if (wifiEdit == WifiEdit::Ssid && !wifiInput.isEmpty()) {
                     nextSsid = wifiInput;
-                    wifiInput = editingHome ? homePassword : editingHotspot ? hotspotPassword : password;
+                    Serial.printf("wifi: name '%s' entered (%s); asking password\n", nextSsid.c_str(),
+                        editingHome ? "home" : editingHotspot ? "hotspot" : "travel");
+                    wifiInput = "";
                     wifiEdit = WifiEdit::Password;
                 } else if (wifiEdit == WifiEdit::Password) {
-                    if ((!editingHome && nextSsid == homeSsid) || (!editingHotspot && nextSsid == hotspotSsid) ||
-                        ((editingHome || editingHotspot) && nextSsid == ssid)) {
-                        status = "Saved Wi-Fi names must differ";
-                    } else if (saveWifi()) {
-                        WiFi.disconnect();
-                        // The network selector reconnects to either saved profile.
-                        status = "Wi-Fi saved; connecting...";
-                    } else status = "Storage write failed; Wi-Fi not saved";
-                    wifiInput = "";
+                    status = "";
+                    Serial.printf("wifi: saving '%s' with %u-character password\n", nextSsid.c_str(), unsigned(wifiInput.length()));
+                    if (saveWifi()) {
+                        if (joinAfterSave) {
+                            // Picked from the scan: join that exact access point now.
+                            picker.joinNow(nextSsid, wifiInput, pendingBssid, pendingChannel);
+                            status = "Saved; joining " + nextSsid + "...";
+                        } else if (!editingHome) {
+                            // Typed name: switch to it even with Home Wi-Fi in range.
+                            picker.prefer(nextSsid);
+                            status = "Wi-Fi saved; joining " + nextSsid + "...";
+                        }
+                    } else if (status.isEmpty()) status = "Storage write failed; Wi-Fi not saved";
+                    wifiInput = ""; joinAfterSave = false;
                     wifiEdit = WifiEdit::None;
                 }
             }
         } else if (confirming) {
             confirming = false;
             if (keys.enter && connected) {
-                if (!backupRoute.usable(backupRequested, atHome())) {
-                    status = "Backup not ready; check VPN setup"; draw(); return;
+                if (!backupRoute.usable(vpnWanted(), atHome())) {
+                    status = "Away VPN not ready yet"; draw(); return;
                 }
-                activeHost = (atHome() || backupRequested) && !homeHost.isEmpty() ? homeHost : host;
+                activeHost = (atHome() || vpnWanted()) && !homeHost.isEmpty() ? homeHost : host;
                 status = "Connecting securely...";
                 busy = true;
-                if (xTaskCreate(wakeTask, "wake-ssh", 24576, nullptr, 1, nullptr) != pdPASS) {
+                if (xTaskCreate(wakeTask, "wake-ssh", 40960, nullptr, 1, nullptr) != pdPASS) {
                     busy = connectAfterWake = false; status = "Not enough memory for SSH task";
                 }
-            } else connectAfterWake = false;
-        } else {
-            for (char c : keys.word) {
-                if ((c == 'l' || c == 'L') && vault.unlocked) {
-                    status = "Locking; restart requires passphrase"; draw(); delay(100); ESP.restart();
-                }
-                if ((c == 'k' || c == 'K') && vault.unlocked) {
-                    status = backupVaultToSd() ? "Encrypted SD backup saved" : "Backup failed; check SD card"; break;
-                }
-                if ((c == 'b' || c == 'B') && BackupRoute::compiled()) {
-                    if (!vault.unlocked) status = "Encrypt storage before direct VPN";
-                    else if (!backupRoute.configured) status = "Import backup_wg configuration first";
-                    else {
-                        auto routeState = backupRoute.state.load();
-                        if (routeState != BackupRoute::Failed && routeState != BackupRoute::Lost) backupRequested = !backupRequested;
-                        status = "Restarting; unlock vault again"; draw(); delay(100); ESP.restart();
-                    }
-                    break;
-                }
-                if ((c == 'e' || c == 'E') && !vault.unlocked) {
-                    vaultMode = VaultMode::NewPassphrase;
-                    status = "Encrypt Wi-Fi, config and wake key";
-                    clearPassword(vaultInput); clearPassword(vaultNewPassphrase); break;
-                }
-                if (c == 'r' || c == 'R') {
-                    rotation = rotation == 1 ? 3 : 1;
-                    M5Cardputer.Display.setRotation(rotation);
-                    break;
-                }
-                if (c == 's' || c == 'S' || c == 'h' || c == 'H' || c == 'n' || c == 'N') {
-                    editingHome = c == 'h' || c == 'H';
-                    editingHotspot = c == 'n' || c == 'N';
-                    wifiEdit = WifiEdit::Ssid;
-                    wifiInput = editingHome ? homeSsid : editingHotspot ? hotspotSsid : ssid;
-                    break;
-                }
-                if (c == 't' || c == 'T') {
-                    if (!connected) status = "Wi-Fi offline";
-                    else if (!backupRoute.usable(backupRequested, atHome())) status = "Backup not ready; check VPN setup";
-                    else if (!terminalPin.startsWith("SHA256:") || terminalPin.length() != 50) {
-                        status = "Set trusted terminal_fingerprint first";
-                    } else {
-                        watchdogActiveHost = atHome() || backupRequested ? watchdogClient.homeHost : watchdogClient.awayHost;
-                        terminalActiveHost = atHome() || backupRequested || watchdogSelected ? terminalHost : terminalAwayHost;
-                        terminalInput = terminalUser;
-                        terminalMode = TerminalMode::Username;
-                    }
-                    break;
-                }
-                if (!confirming && (c == 'v' || c == 'V') && !watchdogProbeBusy.load()) {
-                    if (!vault.unlocked) status = "Encrypt storage before bridge setup";
-                    else if (!watchdogClient.configured) status = "Provision watchdog bridge key first";
-                    else {
-                        configDoc["watchdog_bridge_enabled"] = !watchdogSelected;
-                        if (vault.save(configDoc)) {
-                            watchdogSelected = !watchdogSelected;
-                            status = watchdogSelected ? "Watchdog wake/SSH bridge selected" : "Helper wake/direct SSH selected";
-                        } else { configDoc["watchdog_bridge_enabled"] = watchdogSelected; status = "Route save failed"; }
-                    }
-                    break;
-                }
-                if (c != 'w' && c != 'W' && c != 'a' && c != 'A') continue;
-                if (!connected) status = "Wi-Fi offline; check wake.json";
-                else if (!backupRoute.usable(backupRequested, atHome())) status = "Backup not ready; check VPN setup";
-                else if ((c == 'a' || c == 'A') && (!terminalPin.startsWith("SHA256:") || terminalPin.length() != 50))
-                    status = "Set trusted terminal_fingerprint first";
-                else {
-                    connectAfterWake = c == 'a' || c == 'A';
-                    watchdogActiveHost = atHome() || backupRequested ? watchdogClient.homeHost : watchdogClient.awayHost;
-                    terminalActiveHost = atHome() || backupRequested || watchdogSelected ? terminalHost : terminalAwayHost;
-                    confirming = true; confirmAt = millis();
-                }
-            }
-        }
+            } else { connectAfterWake = false; status = "Cancelled"; }
+        } else menuKeys(keys);
         draw();
     }
     delay(20);

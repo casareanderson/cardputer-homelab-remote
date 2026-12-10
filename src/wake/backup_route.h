@@ -11,7 +11,20 @@
 #include <time.h>
 #ifdef CARDPUTER_WIREGUARD
 #include <WireGuard-ESP32.h>
+extern "C" {
+#include "wireguardif.h"
+}
+#include <lwip/netif.h>
 #endif
+
+// Last step reached by the VPN code. RTC memory survives a crash and reboot,
+// so the next boot can report where it died.
+RTC_NOINIT_ATTR inline char vpnBreadcrumb[40];
+inline void vpnStep(const char *step) {
+    strncpy(vpnBreadcrumb, step, sizeof(vpnBreadcrumb) - 1);
+    vpnBreadcrumb[sizeof(vpnBreadcrumb) - 1] = 0;
+    Serial.printf("vpn: %s\n", step); Serial.flush();
+}
 
 // One tunnel per boot. Never tear down a live lwIP netif that SSH may have used.
 // Switching/retrying the backup route is an explicit reboot and vault unlock.
@@ -22,7 +35,8 @@ public:
     String address, privateKey, publicKey, endpoint;
     unsigned int endpointPort = 0;
     uint32_t clockStarted = 0;
-    uint32_t connectStarted = 0;
+    uint32_t connectStarted = 0, lastHandshakeCheck = 0;
+    bool handshakeLogged = false;
     bool configured = false;
     static bool compiled() {
 #ifdef CARDPUTER_WIREGUARD
@@ -60,27 +74,44 @@ public:
         }
         if (!enabled || home || !compiled() || !configured) return;
         if (current == Idle) {
+            vpnStep("clock sync");
             configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
             clockStarted = millis(); state.store(Clock);
         } else if (current == Clock) {
             if (time(nullptr) >= 1704067200) {
+                vpnStep("clock ok; starting task");
                 state.store(Starting);
                 connectStarted = millis();
                 if (xTaskCreate(connectTask, "backup-vpn", 16384, this, 1, nullptr) != pdPASS) state.store(Failed);
-            } else if (millis() - clockStarted >= 20000) state.store(Failed);
+            } else if (millis() - clockStarted >= 20000) { vpnStep("clock sync timed out"); state.store(Failed); }
         } else if (current == Starting && millis() - connectStarted >= 15000) state.store(Failed);
+#ifdef CARDPUTER_WIREGUARD
+        // Report whether the WireGuard handshake with the server has happened.
+        if (current == Ready && millis() - lastHandshakeCheck >= 5000) {
+            lastHandshakeCheck = millis();
+            ip_addr_t peerIp; u16_t peerPort = 0;
+            bool up = netif_default && wireguardif_peer_is_up(netif_default, 0, &peerIp, &peerPort) == ERR_OK;
+            if (up != handshake || !handshakeLogged) {
+                handshake = up; handshakeLogged = true;
+                Serial.printf("vpn: handshake %s (endpoint %s:%u, netif %c%c)\n", up ? "done" : "NOT done yet",
+                    ipaddr_ntoa(&peerIp), unsigned(peerPort),
+                    netif_default ? netif_default->name[0] : '-', netif_default ? netif_default->name[1] : '-');
+            }
+        }
+#endif
     }
+    bool handshake = false;
     bool usable(bool enabled, bool home) const {
         return !enabled || (home && state.load() == Idle) || (compiled() && state.load() == Ready);
     }
     const char *message() const {
         switch (state.load()) {
-            case Clock: return "Backup VPN: syncing clock...";
-            case Starting: return "Backup VPN: starting...";
-            case Ready: return "Backup route started; SSH verifies host";
-            case Failed: return "Backup setup failed; B reboots to retry";
-            case Lost: return "Backup Wi-Fi lost; B reboots to retry";
-            default: return "Backup route selected";
+            case Clock: return "Away VPN: syncing clock...";
+            case Starting: return "Away VPN: starting...";
+            case Ready: return handshake ? "Away VPN connected" : "Away VPN up; waiting for server";
+            case Failed: return "Away VPN failed; L restarts to retry";
+            case Lost: return "Wi-Fi lost; L restarts the VPN";
+            default: return "Away VPN selected";
         }
     }
 private:
@@ -102,9 +133,11 @@ private:
         bool ok = false;
 #ifdef CARDPUTER_WIREGUARD
         IPAddress ip;
+        vpnStep("wireguard.begin");
         if (ip.fromString(self->address)) ok = self->wireguard.begin(ip, self->privateKey.c_str(),
             self->endpoint.c_str(), self->publicKey.c_str(), self->endpointPort);
 #endif
+        vpnStep(ok ? "wireguard.begin ok" : "wireguard.begin returned false");
         // Ready means the interface was created, not that a handshake completed.
         // Only a successful pinned SSH connection establishes server identity.
         State expected = Starting;

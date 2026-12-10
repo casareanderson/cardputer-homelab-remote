@@ -18,5 +18,10 @@
   "watchdog_bridge_enabled": false,
   "watchdog_bridge_host": "192.0.2.32",
   "watchdog_bridge_away_host": "bridge.example.net",
-  "watchdog_bridge_port": 2222
+  "watchdog_bridge_port": 2222,
+  "server_name": "Server",
+  "helper_name": "Helper",
+  "terminal_route": "auto",
+  "jump_user": "cardputer-jump",
+  "away_vpn": "auto"
 }
