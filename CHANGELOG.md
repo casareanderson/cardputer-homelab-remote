@@ -78,6 +78,8 @@ SSH to the server.
   is the full image for a USB flash at offset 0x0; it replaces everything on the
   device, Launcher included, and can erase saved settings. Make an encrypted
   SD backup (**K**) and keep your recovery code before using it.
+
+### Away VPN (experimental: `cardputer_wake_wg`)
 - Direct WireGuard to a home router, started automatically on non-home
   Wi-Fi (for example a phone hotspot). Tested on hardware: the tunnel comes
   up and SSH reaches the server through it. The status line shows whether

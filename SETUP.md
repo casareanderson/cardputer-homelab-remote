@@ -183,10 +183,12 @@ It is not part of the release image.
 
 Release assets have deliberately different names:
 
-- `cardputer-app-preserves-vault.bin`: application only, written at `0x10000`.
-  It preserves NVS when updating a device with this build's existing partition map.
+- `cardputer-app-preserves-vault.bin`: application only. **This is the file to
+  install from M5Launcher.** Over USB it is written at `0x10000`. It preserves NVS
+  (the vault) when updating a device with this build's existing partition map.
 - `cardputer-factory-clears-vault.bin`: merged bootloader, partitions, boot metadata
-  and application, written at `0x0`. **This particular merged image clears the
+  and application, for a **USB flash** at `0x0`. It replaces everything on the
+  device, M5Launcher included. **This particular merged image clears the
   credential vault.** Packaging verifies that its NVS range (`0x9000`–`0xdfff`)
   contains erased bytes. Afterwards LabLink restores from an SD backup
   (`wake.vault`, made with `K`) using the recovery code, or you provision again.
@@ -197,14 +199,14 @@ built-in USB link.
 
 ### Install with M5Launcher
 
-Put the factory image (`cardputer-factory-clears-vault.bin`) on the SD card and
-install it from M5Launcher's SD menu.
+Put the app image (`cardputer-app-preserves-vault.bin`) on the SD card and install
+it from M5Launcher's SD menu. Launcher and the saved vault stay as they are.
 
-**Installing the factory image erases the saved vault.** First press `K` for an
-encrypted SD backup and keep the recovery code. On the next boot LabLink finds
-`wake.vault` on the card and restores from it: enter the recovery code, then
-choose a new PIN. The app-only image keeps the vault, but needs USB flashing
-(esptool at `0x10000`, see below).
+Don't install `cardputer-factory-clears-vault.bin` from Launcher: it is the full
+image for a USB flash at `0x0`, replaces Launcher and erases the saved vault. If
+you do flash it over USB, first press `K` for an encrypted SD backup and keep the
+recovery code. On the next boot LabLink finds `wake.vault` on the card and
+restores from it: enter the recovery code, then choose a new PIN.
 
 The NVS partition holds the encrypted vault blob (24-byte CPVAULT2 header + plaintext
 payload + 16-byte GCM tag; legacy CPVAULT1 passphrase vaults use a 44-byte header)

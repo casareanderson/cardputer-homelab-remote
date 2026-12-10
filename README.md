@@ -24,6 +24,9 @@ What changed in each release is in [CHANGELOG.md](CHANGELOG.md).
 Wi-Fi join, wake through the helper, key-based SSH to the server, and the
 experimental away VPN over a phone hotspot. The jump route has not been tested
 on hardware yet. Details are in [VALIDATION.md](VALIDATION.md).
+LabLink 2026.12.10 changes the look (a black-and-white UI in the style of the
+logo) and corrects which image to install from M5Launcher; see
+[CHANGELOG.md](CHANGELOG.md).
 
 This project is released under the MIT license. Firmware binaries are available from
 the [Releases](https://github.com/casareanderson/cardputer-homelab-remote/releases)
@@ -79,16 +82,15 @@ the helper being online; helper-free provisioning is not implemented here.
 
 ## Install with M5Launcher
 
-1. **Before you flash, press `K`** to write an encrypted backup (`wake.vault`)
-   to the SD card, and make sure you have the recovery code.
-2. Copy the factory image (`cardputer-factory-clears-vault.bin`) to the SD card
-   and install it from M5Launcher's SD menu.
-3. **Installing the factory image erases the saved vault.** On the next boot
-   LabLink finds `wake.vault` on the card and restores from it: enter the
-   recovery code, then choose a new PIN.
+**Use `cardputer-app-preserves-vault.bin`.** Copy it to the SD card and install
+it from M5Launcher's SD menu. Launcher and your saved settings (the vault) stay
+as they are.
 
-The app-only image (`cardputer-app-preserves-vault.bin`) keeps the vault, but
-has to be flashed over USB (see [SETUP.md](SETUP.md#firmware-updates)).
+`cardputer-factory-clears-vault.bin` is **not** for Launcher. It is the full
+image for a USB flash at offset `0x0`: it replaces everything on the device,
+Launcher included, and erases the saved vault. Before using it, press `K` to
+write an encrypted backup (`wake.vault`) to the SD card and make sure you have
+the recovery code; on the next boot LabLink restores from the card.
 
 ## Controls
 
