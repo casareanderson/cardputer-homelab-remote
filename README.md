@@ -173,7 +173,8 @@ AGENT CHAT
 Pick one and chat in the terminal. Each tool signs in the first time, usually
 with a link and a code you open on your phone. No AI code or API key is on the
 Cardputer, and the account can't open a shell. Keep it unprivileged: agents
-such as Claude Code can run commands as that account. Setup:
+such as Claude Code can run commands as that account. To show only some tools,
+set `AGENT_CHAT_ONLY` (for example `"ollama"`). Setup:
 [docs/AGENT-CHAT.md](docs/AGENT-CHAT.md).
 
 ## Away from home
@@ -216,6 +217,9 @@ such as Claude Code can run commands as that account. Setup:
 | "Gate unreachable" or "Gate TLS check failed" | Check the gate's address, port and certificate; away from home, check the VPN allows the gate |
 | "First wake or SSH with the pass" | Phone required and Remove old keys unlock after one successful certificate login |
 | "Away VPN not ready yet" | Wait for the clock sync and tunnel; `L` restarts to retry |
+| "Agent Chat needs a key or passkey" | Approve a pass on your phone first (or keep a terminal key in the vault) |
+| Agent Chat login refused | Check the server lets the account in: its principal or key, and `AllowUsers` if your sshd uses it. See [docs/AGENT-CHAT.md](docs/AGENT-CHAT.md) |
+| Launcher lists the app under another name | Launcher names apps after the file: install `LabLink.bin` and delete the old entry |
 
 ## Build from source
 
@@ -238,16 +242,18 @@ g++ -std=c++14 -g -fsanitize=address,undefined tools/test_terminal.cpp -o /tmp/t
 g++ -std=c++14 -g -fsanitize=address,undefined tools/test_bridge_protocol.cpp -lmbedcrypto -o /tmp/test-bridge && /tmp/test-bridge
 ```
 
-Release binaries are built in CI against pinned toolchains, with SHA-256
-checksums and relinking materials (for LGPL compliance). To reproduce them, use
-the toolchain versions in [VALIDATION.md](VALIDATION.md).
+Release binaries are built from a clean checkout with the pinned toolchain (CI
+runs the same build on every push) and published with SHA-256 checksums and
+relinking materials (for LGPL compliance). The versions used for each release
+are in [VALIDATION.md](VALIDATION.md).
 
 ## Project status
 
 Tested on a Cardputer ADV: PIN unlock and recovery, Wi-Fi, wake through the
 helper, key-based SSH, the away VPN over a phone hotspot, M5Launcher install
-and Open Launcher, and the passkey gate (approval, certificate logins, Phone
-required, Remove old keys). The jump route has not been tested on hardware.
+and Open Launcher, the passkey gate (approval, certificate logins, Phone
+required, Remove old keys) and Agent Chat with Ollama. The jump route has not
+been tested on hardware.
 Test evidence is in [VALIDATION.md](VALIDATION.md).
 
 The optional ESP32-P4 watchdog was deployed on one private installation; its
