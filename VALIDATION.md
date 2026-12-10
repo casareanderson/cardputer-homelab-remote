@@ -8,7 +8,50 @@ Sanitised candidate published as public release v1.0.0-rc1 on 6 December 2026.
 This record combines the release-candidate build and review evidence with
 private P4 deployment checks performed on 6 December 2026. That record did not
 claim a physical Cardputer test or a complete away-route test; the LabLink
-2026.12.09 entry below adds the Cardputer ADV hardware tests.
+2026.12.09 and 2026.12.10.1 entries below add the Cardputer ADV hardware tests.
+
+## LabLink 2026.12.10.1 (10 December 2026)
+
+Hardware evidence for the passkey gate in [CHANGELOG.md](CHANGELOG.md), tested
+by the owner on a **Cardputer ADV** against a private gate on the home network,
+and confirmed in the servers' SSH logs:
+
+- **Phone approval:** the device showed the QR code and 4 words, the owner
+  approved with a passkey on an Android phone, and the device received its
+  certificates.
+- **Certificate login for wake and SSH:** both servers logged the login as an
+  `ED25519-CERT` with the gate's key ID (`lablink:<device>:<request>`), not a
+  stored key: SSH to the terminal server (terminal CA) and the wake account on
+  the helper (wake CA).
+- **Phone required** was switched on after that first certificate login, and
+  the wake that followed used the certificate.
+- **Remove old keys** deleted the stored SSH keys from the vault.
+- **Open Launcher** returned to M5Launcher through the deep-sleep wake.
+- Installing from Launcher as **`LabLink.bin`** (the app listed as "LabLink").
+- **Agent Chat** (10 December): the device opened the tools menu over SSH and
+  chatted with Ollama on another machine. The server logged the login as an
+  `ED25519-CERT` with the gate's key ID. This test used a firmware build of the
+  same code made on the owner's computer, not the release asset itself.
+
+**Not yet tested on hardware:** the jump route.
+
+Release build for this entry (10 December 2026, same virtualenv and toolchain as
+2026.12.10: Python 3.13.5, PlatformIO 6.2.0, Espressif32 6.7.0, Arduino-ESP32
+2.0.16):
+
+- **31 Python tests passed**; native terminal and bridge-protocol ASan/UBSan
+  tests passed (mbedTLS 3.6 headers); `shellcheck examples/agent-chat.sh`
+  (0.10.0) clean.
+- `cardputer_wake`: static RAM **72,632 bytes** (22.2%); application
+  **1,587,229 bytes**, 50.5% of the 3,145,728-byte application partition.
+  Application SHA256:
+  `9602c9f5cb672bf69fda21abf19ec47ea235b579f578bb86f0b648e22adc78af`
+  (`LabLink.bin` is the same file).
+- `cardputer_wake_wg` (experimental, not a release asset): static RAM
+  **73,800 bytes** (22.5%); application **1,611,281 bytes** (51.2%).
+- `tools/verify_licences.py` verified 23 notice files, now including the
+  BIP-39 English word list (MIT). `tools/package_release.py` checked the flash
+  map and wrote `SHA256SUMS`.
 
 ## LabLink 2026.12.09 (9 December 2026)
 

@@ -2,119 +2,278 @@
   <img src="docs/lablink-logo.png" alt="LabLink logo" width="160">
 </p>
 
-# LabLink
+<h1 align="center">LabLink</h1>
 
-A pocket wake/wait/SSH terminal for the M5Stack Cardputer ADV, with an
-independent wired ESP32-P4 watchdog and a retained host-helper backup route.
-This repository was called Cardputer Homelab Remote; the firmware is now
-**LabLink**.
+<p align="center">
+  <b>A pocket remote for your homelab.</b><br>
+  Wake your server and open SSH from an M5Stack Cardputer ADV, at home or away,
+  with logins your phone has to approve.
+</p>
 
-Unlock the encrypted vault with a PIN at startup, connect through home Wi-Fi, a
-travel router or a hotspot, and wake a fixed server before opening SSH. The
-first boot shows a one-time recovery code as a QR code; scan it with your phone
-and keep it in a password manager. The bridge authenticates requests; SSH
-remains encrypted from the handheld to the server and checks the server's
-host key.
+---
+
+LabLink turns a Cardputer ADV into a small, encrypted homelab remote. It wakes a
+server that sleeps to save power, waits until the server is up, and drops you
+into a real SSH terminal. It works on your home Wi-Fi, a travel router or a
+phone hotspot, and it is built so that a lost device gives the finder as little
+as possible.
 
 What changed in each release is in [CHANGELOG.md](CHANGELOG.md).
 
-## Status
+## Features
 
-**Tested on a Cardputer ADV** (LabLink 2026.12.09): PIN unlock and recovery QR,
-Wi-Fi join, wake through the helper, key-based SSH to the server, and the
-experimental away VPN over a phone hotspot. The jump route has not been tested
-on hardware yet. Details are in [VALIDATION.md](VALIDATION.md).
-LabLink 2026.12.10 changes the look (a black-and-white UI in the style of the
-logo) and corrects which image to install from M5Launcher; see
-[CHANGELOG.md](CHANGELOG.md).
+- **Wake, wait, SSH.** Wake-on-LAN through a restricted helper (or an optional
+  ESP32-P4 watchdog), a "server is reachable" check, then a full SSH terminal
+  with colours, scrollback and an alternate screen.
+- **Encrypted vault.** All settings and keys are sealed with AES-256-GCM.
+  Unlock with an 8-12 digit PIN; a one-time recovery code (shown as a QR code)
+  opens it if the PIN is lost.
+- **Phone-approved logins (optional).** With the passkey gate, the Cardputer
+  holds no permanent SSH keys. You approve each session on your phone with a
+  passkey, and it gets SSH certificates that end after at most 24 hours.
+  See [Passkey gate](#passkey-gate-phone-approved-logins).
+- **Host keys pinned.** Every SSH connection checks the server's SHA-256 host
+  key fingerprint before logging in.
+- **Home, travel router and hotspot.** Saved Wi-Fi profiles, a Wi-Fi scanner,
+  a jump route through a helper, and an experimental WireGuard VPN that starts
+  by itself away from home.
+- **Encrypted SD backups.** `K` writes `wake.vault` to the SD card; a wiped or
+  replacement device restores from it with the recovery code.
+- **Agent Chat.** One button opens the AI tools on your server (Ollama,
+  Claude Code, OpenCode, Gemini, Codex, Grok and more) in the terminal, with
+  no AI code or API keys on the device. See [Agent Chat](#agent-chat).
+- **Plays well with M5Launcher.** Install it next to other firmware and return
+  to Launcher from the settings.
 
-This project is released under the MIT license. Firmware binaries are available from
-the [Releases](https://github.com/casareanderson/cardputer-homelab-remote/releases)
-page with SHA-256 checksums and relinking materials (for LGPL compliance).
+## How the security fits together
 
-The watchdog was deployed and exercised on one private installation. The code
-is parameterised for any compatible LAN topology. Example addresses in
-`examples/` use TEST-NET (192.0.2.x / RFC 5737) documentation ranges and must
-be replaced before real use.
+| If someone has... | They get |
+|---|---|
+| The Cardputer, locked | Nothing usable: the vault needs the PIN, and 10 wrong PINs erase the PIN slot |
+| The Cardputer and your PIN, passkey gate with **Phone required** | No SSH or wake without your phone and its passkey. They can see the saved Wi-Fi and VPN settings, so limit what the device's VPN peer can reach |
+| The Cardputer and your PIN, no gate | The dedicated, restricted keys in the vault. Remove them from your servers if the device is lost |
+| The SD card backup | Nothing without the recovery code |
+| A copy of the flash chip | An offline PIN-guessing attempt. Flash encryption is off so M5Launcher keeps working; see [SECURITY.md](SECURITY.md) |
 
-## Build and test
+The full boundary and its limits are in [SECURITY.md](SECURITY.md).
 
-Use Python 3.13, PlatformIO 6.2.0+ and the framework versions in `platformio.ini`.
+## What you need
+
+- An **M5Stack Cardputer ADV** and a FAT32 microSD card.
+- A server to wake and log in to, with **SSH** and **Wake-on-LAN** enabled.
+- A small always-on machine on the same network (a Raspberry Pi, NAS or
+  similar) to run the wake helper, and optionally the passkey gate.
+- For away-from-home use: a travel router with a VPN home, or WireGuard on your
+  home router (experimental build).
+- Optional: [M5Launcher](https://github.com/bmorcelli/Launcher), to keep
+  LabLink alongside other firmware.
+
+## Quick start
+
+1. **Get the firmware** from the
+   [Releases](https://github.com/casareanderson/cardputer-homelab-remote/releases)
+   page and check it against `SHA256SUMS`.
+2. **Set up your server and helper**: the wake helper, a dedicated restricted
+   SSH key and your host fingerprints. Follow [SETUP.md](SETUP.md).
+3. **Prepare the SD card**: copy `examples/wake.example.json` to `wake.json`,
+   fill in your own values, and put it on the card with `wake_key.pem` (and
+   optionally `terminal_key.pem`).
+4. **Install** (see [Installing](#installing)).
+5. **First start**:
+   - LabLink shows a **recovery code** as a QR code. Scan it into your
+     password manager **before anything else**, then type its last 4
+     characters.
+   - Choose an **8-12 digit PIN** and repeat it.
+   - LabLink seals everything into the vault and deletes the plain files
+     from the card.
+6. **Press `K`** to write an encrypted backup to the SD card. Keep a copy on
+   your computer, and check it with `tools/check_recovery_code.py` (see
+   [Backups and recovery](#backups-and-recovery)).
+
+## Installing
+
+**With M5Launcher (recommended).**
+1. Download **`LabLink.bin`** from the release and copy it to the SD card.
+   Launcher names each app after its file. (`LabLink.bin` is byte-identical to
+   `cardputer-app-preserves-vault.bin`; both are in `SHA256SUMS`.)
+2. In Launcher, choose **SD**, then `LabLink.bin`, then install.
+3. To update later, install the new `LabLink.bin` the same way, then delete the
+   old LabLink entry in Launcher. Your settings and vault are kept: they live
+   outside the app.
+
+**Getting back to Launcher.** Use **Settings → Display → Open Launcher**, then
+press **Enter** during Launcher's countdown. Without it: unplug USB, switch off
+and on, and press **Enter**. Launcher only opens after a real power-on or a
+wake from deep sleep, and with USB connected, switching off is not a power-on.
+
+**Never install `cardputer-factory-clears-vault.bin` from Launcher.** It is the
+full image for a USB flash at offset `0x0`: it replaces everything, Launcher
+included, and erases the vault. Before using it, press `K` for a backup and make
+sure you have the recovery code.
+
+## Using it
+
+The main screen is an icon carousel: **Wake**, **Wake+SSH**, **SSH**,
+**Agent Chat**, **Settings**, **Lock**. `,` and `/` move, **Enter** selects.
+
+| Key | Action |
+|---|---|
+| `W` | Wake the server |
+| `A` | Wake, then SSH |
+| `S` | SSH |
+| `C` | Agent Chat |
+| `H` | Wi-Fi scan |
+| `K` | Encrypted SD backup |
+| `L` | Lock (restart; PIN needed) |
+| `R` | Rotate the screen |
+
+Settings holds Wi-Fi, SSH route, Connections, Display and Security. Most fields
+can be edited on the device.
+
+## Passkey gate: phone-approved logins
+
+The passkey gate removes the permanent SSH keys from the Cardputer.
+
+1. After the PIN, LabLink makes a fresh key that exists only in memory and asks
+   your gate for access.
+2. It shows a **QR code** and **4 words**. Scan the QR with your phone, check
+   the words match, and approve with your **passkey**.
+3. The gate returns SSH certificates for that key, valid for 1, 8 or 24 hours
+   and limited to your own networks. Wake and SSH use them.
+4. A lock or reboot wipes the key and certificates; a lost device is revoked on
+   the gate.
+
+LabLink checks the 4 words against its own key and refuses to continue if they
+differ, and it checks the gate's TLS certificate and host name.
+
+When a certificate login has worked once, two settings appear under
+**Settings → Security**:
+- **Phone required**: nothing but Wi-Fi settings is reachable until your phone
+  approves, and stored keys are never used.
+- **Remove old keys**: deletes the permanent SSH keys from the vault.
+
+The gate itself is a separate service you run on your home network; it is not
+part of this repository. [docs/PASSKEY-GATE.md](docs/PASSKEY-GATE.md) describes
+what it must provide, how to set up the Cardputer and what your servers need.
+
+## Agent Chat
+
+**Agent Chat** (or `C`) logs in to a dedicated account on your server whose
+only command is a menu of the AI tools installed there:
+
+```
+AGENT CHAT
+ 1  Ollama (local)
+ 2  Claude Code
+ 3  OpenCode
+ 4  Grok CLI
+ q  quit
+```
+
+Pick one and chat in the terminal. Each tool signs in the first time, usually
+with a link and a code you open on your phone. No AI code or API key is on the
+Cardputer, and the account can't open a shell. Keep it unprivileged: agents
+such as Claude Code can run commands as that account. To show only some tools,
+set `AGENT_CHAT_ONLY` (for example `"ollama"`). Setup:
+[docs/AGENT-CHAT.md](docs/AGENT-CHAT.md).
+
+## Away from home
+
+- **Travel router**: if it has a VPN to your home network, LabLink uses it as
+  if it were at home.
+- **Jump route**: SSH through the helper to a server that is only reachable
+  inside your network. See [SETUP.md](SETUP.md#jump-route).
+- **Away VPN (experimental)**: the `cardputer_wake_wg` build starts WireGuard to
+  your home router on any Wi-Fi that isn't home or the travel router (for
+  example a phone hotspot). It is not part of the release assets; build it
+  yourself. See [SETUP.md](SETUP.md#away-vpn-experimental).
+
+## Backups and recovery
+
+- **`K`** writes `wake.vault` (and keeps the previous one as `wake.vault.bak`)
+  to the SD card. It is encrypted, and only the **recovery code** opens it.
+- **Restore**: on a blank or wiped Cardputer, put `wake.vault` on the card and
+  start LabLink; it asks for the recovery code, then a new PIN.
+- **Check a backup on your computer** before you need it. The code is read at a
+  hidden prompt and never printed or stored:
+  ```sh
+  python -m pip install cryptography
+  python tools/check_recovery_code.py /path/to/wake.vault
+  ```
+- **New recovery code** (Settings → Security): older backups stop opening, so
+  press `K` straight after.
+- **Lost both the PIN and the recovery code?** The vault can't be opened; there
+  is no back door. Set the device up again from your files.
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| Can't get back to Launcher | Settings → Display → Open Launcher, or unplug USB, power off and on, press Enter |
+| Asks for a recovery code after installing | The vault was erased (usually the factory image). Restore from `wake.vault` with the recovery code |
+| "Use 8-12 digits" | PINs are digits only, 8 to 12 long |
+| "Host key mismatch" | The server's host key changed. Check it through a trusted channel before updating the fingerprint |
+| "Words differ: not trusted" | The gate's reply didn't match the device's key. Don't approve; check you're talking to your own gate |
+| "Gate unreachable" or "Gate TLS check failed" | Check the gate's address, port and certificate; away from home, check the VPN allows the gate |
+| "First wake or SSH with the pass" | Phone required and Remove old keys unlock after one successful certificate login |
+| "Away VPN not ready yet" | Wait for the clock sync and tunnel; `L` restarts to retry |
+| "Agent Chat needs a key or passkey" | Approve a pass on your phone first (or keep a terminal key in the vault) |
+| Agent Chat login refused | Check the server lets the account in: its principal or key, and `AllowUsers` if your sshd uses it. See [docs/AGENT-CHAT.md](docs/AGENT-CHAT.md) |
+| Launcher lists the app under another name | Launcher names apps after the file: install `LabLink.bin` and delete the old entry |
+
+## Build from source
+
+Use Python 3.13, PlatformIO 6.2.0+ and the versions pinned in `platformio.ini`.
 
 ```sh
 python -m pip install -r requirements-build.lock
 python -m unittest discover -s tools -p 'test_*.py'
-pio run -e cardputer_wake
-pio run -e cardputer_wake_wg   # optional: experimental away VPN build
+pio run -e cardputer_wake        # release image
+pio run -e cardputer_wake_wg     # optional: experimental away VPN
 ```
 
-`cardputer_wake` is the release image. `cardputer_wake_wg` adds the
-experimental away VPN (WireGuard) and is not part of the release assets.
+Uploads use `upload_speed = 115200` and `--no-stub`; faster settings drop the
+Cardputer ADV's built-in USB link.
 
-Uploads use `upload_speed = 115200` and `--no-stub`: faster settings dropped
-the Cardputer ADV's built-in USB link.
-
-### Reproducible builds
-
-Firmware binaries are available from releases; they are built against pinned
-PlatformIO/ESP-IDF toolchains. To reproduce them locally you must use the same
-toolchain versions listed under "Baseline evidence" in [VALIDATION.md](VALIDATION.md)
-and install `requirements-build.lock` first. The packaging script (`tools/package_release.py`)
-verifies SHA-256 checksums and produces release assets.
-
-Native tests require a C++ compiler and mbedTLS development headers:
+Native tests need a C++ compiler and the mbedTLS headers:
 
 ```sh
-g++ -std=c++14 -g -fsanitize=address,undefined tools/test_terminal.cpp -o /tmp/test-terminal
-/tmp/test-terminal
-g++ -std=c++14 -g -fsanitize=address,undefined tools/test_bridge_protocol.cpp -lmbedcrypto -o /tmp/test-bridge
-/tmp/test-bridge
+g++ -std=c++14 -g -fsanitize=address,undefined tools/test_terminal.cpp -o /tmp/test-terminal && /tmp/test-terminal
+g++ -std=c++14 -g -fsanitize=address,undefined tools/test_bridge_protocol.cpp -lmbedcrypto -o /tmp/test-bridge && /tmp/test-bridge
 ```
 
-See [SETUP.md](SETUP.md) for first-boot PIN setup, keys, both network routes,
-the jump route, the away VPN and updates. See [SECURITY.md](SECURITY.md) for the
-security boundary and its limits. Upstream dependency obligations are tracked
-in [THIRD_PARTY.md](THIRD_PARTY.md).
+Release binaries are built from a clean checkout with the pinned toolchain (CI
+runs the same build on every push) and published with SHA-256 checksums and
+relinking materials (for LGPL compliance). The versions used for each release
+are in [VALIDATION.md](VALIDATION.md).
 
-The current vault format requires helper SSH credentials as a provisioned backup
-even when the watchdog is selected. The watchdog wake/relay path works without
-the helper being online; helper-free provisioning is not implemented here.
+## Project status
 
-## Install with M5Launcher
+Tested on a Cardputer ADV: PIN unlock and recovery, Wi-Fi, wake through the
+helper, key-based SSH, the away VPN over a phone hotspot, M5Launcher install
+and Open Launcher, the passkey gate (approval, certificate logins, Phone
+required, Remove old keys) and Agent Chat with Ollama. The jump route has not
+been tested on hardware.
+Test evidence is in [VALIDATION.md](VALIDATION.md).
 
-**Use `cardputer-app-preserves-vault.bin`.** Copy it to the SD card and install
-it from M5Launcher's SD menu. Launcher and your saved settings (the vault) stay
-as they are.
+The optional ESP32-P4 watchdog was deployed on one private installation; its
+code is parameterised for other networks. Example addresses use documentation
+ranges (192.0.2.x, RFC 5737) and must be replaced.
 
-`cardputer-factory-clears-vault.bin` is **not** for Launcher. It is the full
-image for a USB flash at offset `0x0`: it replaces everything on the device,
-Launcher included, and erases the saved vault. Before using it, press `K` to
-write an encrypted backup (`wake.vault`) to the SD card and make sure you have
-the recovery code; on the next boot LabLink restores from the card.
+## Documentation
 
-## Controls
+| | |
+|---|---|
+| [SETUP.md](SETUP.md) | Helper, keys, first boot, routes, away VPN, updates |
+| [docs/PASSKEY-GATE.md](docs/PASSKEY-GATE.md) | Phone-approved logins with the passkey gate |
+| [docs/AGENT-CHAT.md](docs/AGENT-CHAT.md) | AI command-line tools from the Cardputer |
+| [SECURITY.md](SECURITY.md) | Security boundary and its limits |
+| [VALIDATION.md](VALIDATION.md) | What was tested, and how |
+| [CHANGELOG.md](CHANGELOG.md) | Changes in each release |
+| [THIRD_PARTY.md](THIRD_PARTY.md) | Third-party licences and relinking materials |
 
-The main screen is an icon carousel: Wake, Wake+SSH, SSH, Settings, Lock.
-`,` and `/` move, ENTER selects.
+## Licence
 
-Shortcuts: `W` wake; `A` wake then SSH; `S` SSH (was `T`); `H` Wi-Fi scan;
-`R` screen rotation; `L` lock; `K` encrypted SD backup.
-
-Wi-Fi is under Settings, together with SSH route, Connections, Display,
-Security and About. Most config fields can be edited on the device. The
-terminal supports colours, cursor control, an alternate screen, scrollback,
-Fn arrows and font switching. There is no automatic plaintext credential
-unlock and no eFuse programming.
-
-WDCP1 retains the historical `WAKE_G4`, `STATUS_G4` and `SSH_G4` wire IDs for
-interoperability. They refer to the single destination configured by the owner;
-clients cannot supply an arbitrary relay address.
-
-## Away VPN (experimental)
-
-The separate `cardputer_wake_wg` build adds direct WireGuard to a home router.
-It starts automatically on Wi-Fi that is neither a home network nor the travel
-router (for example a phone hotspot). See
-[SETUP.md](SETUP.md#away-vpn-experimental) and [CHANGELOG.md](CHANGELOG.md).
-A travel router with a working home VPN route can still carry the standard
-build's traffic.
+MIT, see [LICENSE](LICENSE). Third-party components keep their own licences;
+see [THIRD_PARTY.md](THIRD_PARTY.md). This project was called Cardputer Homelab
+Remote; the firmware is now **LabLink**.
