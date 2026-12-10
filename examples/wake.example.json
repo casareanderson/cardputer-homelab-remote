@@ -23,5 +23,6 @@
   "helper_name": "Helper",
   "terminal_route": "auto",
   "jump_user": "cardputer-jump",
-  "away_vpn": "auto"
+  "away_vpn": "auto",
+  "agent_user": "agent-chat"
 }

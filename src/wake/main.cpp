@@ -20,6 +20,9 @@
 #include <lwip/sockets.h>
 #include "backup_route.h"
 #include "watchdog_client.h"
+#include "gate.h"
+#include <esp_sleep.h>
+#include <esp_partition.h>
 
 // Legacy SD import remains available until the user creates an internal vault.
 static CredentialVault vault;
@@ -48,6 +51,10 @@ static int homeCount = 0;
 static bool legacyHome = true;   // set false once migrated to new format
 static String homeHost, activeHost;
 static String terminalHost, terminalAwayHost, terminalUser, terminalPin;
+// Agent Chat: an SSH session to a dedicated account whose forced command is a
+// menu of AI command-line tools (see examples/agent-chat.sh).
+static String agentUser = "agent-chat";
+static String sessionUser;   // the account the running terminal session logs in as
 static String terminalPassword, terminalActiveHost;
 // Optional dedicated key for the SSH terminal (vault: terminal_private_key).
 static String terminalKey;
@@ -57,7 +64,7 @@ static String terminalRoute = "auto", jumpUser = "cardputer-jump";
 // helper that sends the wake packet and relays the jump. Set in the config.
 static String serverName = "Server", helperName = "Helper";
 static constexpr const char *APP_NAME = "LabLink";
-static constexpr const char *APP_VERSION = "2026.12.10";
+static constexpr const char *APP_VERSION = "2026.12.10.1";
 static unsigned int terminalPort = 22;
 static uint8_t terminalFontSize = 1;
 static std::atomic<unsigned int> terminalDimensions{40u << 16 | 13u};
@@ -248,6 +255,15 @@ static bool connectAfterWake = false, waitingForSsh = false;
 static uint32_t waitStarted = 0, lastProbe = 0;
 static uint32_t confirmAt = 0;
 static String status = "Starting";
+// Passkey gate: config from the vault, approval flow, approved access (RAM only).
+static gate::Config gateConfig;
+static gate::Flow gateFlow;
+static gate::Access gateAccess;
+static bool gateAskWhenOnline = false;   // ask once the network is up after unlock
+static bool gateSkipped = false;         // owner cancelled: use the stored keys until next unlock
+static bool gateRequired = false;        // vault "gate_required": nothing works until the phone approves
+static std::atomic<bool> gateCertLoginOk{false};   // a server accepted the passkey certificate this session
+static bool gateLocked() { return gateRequired && gateConfig.configured && !gateAccess.active(); }
 enum class WifiEdit { None, Ssid, Password, AskHome };
 static WifiEdit wifiEdit = WifiEdit::None;
 static String wifiInput, nextSsid;
@@ -302,6 +318,9 @@ static uint16_t tone(const String &s) {
 }
 }  // namespace ui
 
+static void draw();
+static bool gateLockScreen();
+static void statusFooter(const char *hint);
 static void drawHeader(const String &title);
 static void drawFooter(const String &text, uint16_t colour);
 static void drawMenu();
@@ -311,6 +330,44 @@ static void draw() {
     d.setCursor(0, 0);
     ui::body();
     const int L = 4;   // left margin
+    if (vaultMode == VaultMode::Off && gateFlow.busy()) {
+        ui::strong(L, 4, "APPROVE ACCESS", ui::INK);
+        d.drawFastHLine(0, 15, d.width(), ui::LINE);
+        if (gateFlow.state == gate::State::Pending) {
+            d.qrcode(gateFlow.url, 2, 19, 98);
+            ui::big();
+            int y = 22, start = 0;
+            for (int i = 0; i < 4; ++i) {
+                int sp = gateFlow.words.indexOf(' ', start);
+                String w = sp < 0 ? gateFlow.words.substring(start) : gateFlow.words.substring(start, sp);
+                ui::text(108, y, w); y += 21; start = sp + 1;
+            }
+            int left = gateFlow.secondsLeft();
+            ui::body();
+            ui::text(108, 108, "Check words. " + String(left / 60) + ":" + (left % 60 < 10 ? "0" : "") + String(left % 60), ui::DIM);
+            drawFooter(gateFlow.message + "  ` cancel", ui::INK);
+        } else {
+            ui::bold();
+            ui::text(L, 40, gateFlow.message, gateFlow.state == gate::State::Approved ? ui::OK : ui::BAD);
+            ui::body();
+            if (gateFlow.state == gate::State::Approved) ui::text(L, 66, "Wake and SSH use it until it ends.", ui::DIM);
+            else ui::text(L, 66, "Stored keys still work if accepted.", ui::DIM);
+            drawFooter("ENTER close   R retry", ui::INK);
+        }
+        return;
+    }
+    if (vaultMode == VaultMode::Off && gateLockScreen()) {
+        ui::strong(L, 4, "PHONE APPROVAL NEEDED", ui::INK);
+        d.drawFastHLine(0, 15, d.width(), ui::LINE);
+        ui::bold();
+        ui::text(L, 30, "ENTER  ask phone");
+        ui::text(L, 52, "W      Wi-Fi");
+        ui::text(L, 74, "L      lock");
+        ui::body();
+        ui::text(L, 100, WiFi.status() == WL_CONNECTED ? "Online: " + WiFi.SSID() : String("Offline: pick Wi-Fi with W"), ui::DIM);
+        statusFooter("Approve on your phone to continue");
+        return;
+    }
     if (vaultMode != VaultMode::Off) {
         if (vaultMode == VaultMode::ShowRecovery) {
             String shown = CredentialVault::formatCode(recoveryCode);
@@ -447,10 +504,13 @@ static bool loadConfig() {
     hotspotPassword = doc["hotspot_wifi_password"] | "";
     loadHomeEntries(doc);
     backupRoute.load(doc["backup_wg"].as<JsonVariantConst>());
+    gateConfig.load(doc["gate"].as<JsonVariantConst>());
+    gateRequired = gateConfig.configured && (doc["gate_required"] | false);
     homeHost = doc["home_ssh_host"] | "";
     terminalHost = doc["terminal_host"] | "";
     terminalAwayHost = doc["terminal_away_host"] | terminalHost;
     terminalUser = doc["terminal_user"] | "";
+    agentUser = doc["agent_user"] | "agent-chat";
     terminalKey = doc["terminal_private_key"] | "";
     terminalRoute = doc["terminal_route"] | "auto";
     if (terminalRoute != "direct" && terminalRoute != "jump") terminalRoute = "auto";
@@ -505,7 +565,8 @@ static bool loadConfig() {
         privateKey = key.readString(); key.close();
         doc["wake_private_key"] = privateKey;
     }
-    if (privateKey.isEmpty() || privateKey.length() > 8192) { status = "Invalid wake key"; return false; }
+    // With the passkey gate the stored keys are optional ("Remove old keys").
+    if ((privateKey.isEmpty() && !gateConfig.configured) || privateKey.length() > 8192) { status = "Invalid wake key"; return false; }
     if (!vault.unlocked && terminalKey.isEmpty()) {
         File tkey = SD.open("/terminal_key.pem");
         if (tkey && tkey.size() > 0 && tkey.size() <= 8192) { terminalKey = tkey.readString(); doc["terminal_private_key"] = terminalKey; }
@@ -572,6 +633,67 @@ static void importKeysFromSd() {
         }
         wg.clear();
     }
+    // Passkey gate: /gate.json holds the gate object (host, port, optional
+    // address, device_id, device_name). No secrets; sealed like the rest.
+    if (SD.exists("/gate.json")) {
+        File file = SD.open("/gate.json");
+        JsonDocument g;
+        bool parsed = file && file.size() > 0 && file.size() <= 1024 && !deserializeJson(g, file);
+        if (file) file.close();
+        gate::Config probe;
+        if (!parsed || !probe.load(g.as<JsonVariantConst>())) {
+            status = "gate.json invalid; not imported";
+        } else {
+            JsonDocument old; old.set(configDoc["gate"]);
+            configDoc["gate"] = g.as<JsonObjectConst>();
+            if (!vault.save(configDoc)) {
+                configDoc["gate"] = old.as<JsonVariantConst>(); status = "Gate import failed";
+            } else {
+                gateConfig.load(configDoc["gate"].as<JsonVariantConst>());
+                bool removed = SD.remove("/gate.json");
+                status = removed ? "Passkey gate imported" : "Gate imported; delete gate.json";
+                gateAskWhenOnline = true;
+            }
+        }
+    }
+}
+
+// Public-key login: the passkey certificate first (when approved), then the
+// stored key while servers still accept it. profile: 0 terminal, 1 wake.
+static int authPublicKey(ssh_session session, int profile, const String &storedPem, const char *label) {
+    int rc = SSH_AUTH_DENIED;
+    if (gateAccess.active() && !gateAccess.certs[profile].isEmpty()) {
+        ssh_key key = nullptr, cert = nullptr;
+        String line = gateAccess.certs[profile];
+        int a = line.indexOf(' '), b = line.indexOf(' ', a + 1);
+        String b64 = b < 0 ? line.substring(a + 1) : line.substring(a + 1, b);
+        if (ssh_pki_import_privkey_base64(gateAccess.keyPem.c_str(), nullptr, nullptr, nullptr, &key) == SSH_OK &&
+            ssh_pki_import_cert_base64(b64.c_str(), SSH_KEYTYPE_ED25519_CERT01, &cert) == SSH_OK &&
+            ssh_pki_copy_cert_to_privkey(cert, key) == SSH_OK)
+            rc = ssh_userauth_publickey(session, nullptr, key);
+        else rc = SSH_AUTH_ERROR;
+        Serial.printf("%s: passkey certificate login %s\n", label, rc == SSH_AUTH_SUCCESS ? "ok" : ssh_get_error(session));
+        if (cert) ssh_key_free(cert);
+        if (key) ssh_key_free(key);
+        if (rc == SSH_AUTH_SUCCESS) { gateCertLoginOk.store(true); return rc; }
+    }
+    if (storedPem.isEmpty() || gateRequired) return rc;   // phone required: no stored-key fallback
+    ssh_key key = nullptr;
+    rc = ssh_pki_import_privkey_base64(storedPem.c_str(), nullptr, nullptr, nullptr, &key) == SSH_OK
+        ? ssh_userauth_publickey(session, nullptr, key) : SSH_AUTH_ERROR;
+    if (key) ssh_key_free(key);
+    Serial.printf("%s: stored key login %s\n", label, rc == SSH_AUTH_SUCCESS ? "ok" : ssh_get_error(session));
+    return rc;
+}
+
+// True when a passkey approval is needed first; starts it.
+static bool gateNeedsApproval() {
+    if (!gateConfig.configured || gateAccess.active() || (gateSkipped && !gateRequired)) return false;
+    status = "Asking the gate...";
+    draw();
+    gateFlow.start(gateConfig);
+    if (gateFlow.state == gate::State::Failed) { status = gateFlow.message; gateFlow.reset(); return false; }
+    return true;
 }
 
 // Keep non-Wi-Fi settings and key material unchanged during keyboard setup.
@@ -872,6 +994,7 @@ static void vaultFinished() {
     importVault.clear(); vaultMode = VaultMode::Off; startNetwork();
     importKeysFromSd();
     checkKeys();
+    gateAskWhenOnline = gateConfig.configured;
 }
 
 static void vaultKeys(const Keyboard_Class::KeysState &keys) {
@@ -1068,7 +1191,7 @@ static void jumpPumpTask(void *arg) {
 
 // Returns the local socket for the server session, or -1 with err set.
 static int openJumpTunnel(String &err) {
-    if (terminalKey.isEmpty()) { err = "No terminal key for the jump"; return -1; }
+    if (terminalKey.isEmpty() && !gateAccess.active()) { err = "No terminal key for the jump"; return -1; }
     String helperHost = (atHome() || vpnWanted()) && !homeHost.isEmpty() ? homeHost : host;
     ssh_session session = ssh_new();
     if (!session) { err = "Not enough memory for jump"; return -1; }
@@ -1084,8 +1207,7 @@ static int openJumpTunnel(String &err) {
     do {
         if (ssh_connect(session) != SSH_OK) { err = helperName + " unreachable"; break; }
         if (!pinned(session, fingerprint)) { err = helperName + " host key mismatch"; break; }
-        if (ssh_pki_import_privkey_base64(terminalKey.c_str(), nullptr, nullptr, nullptr, &key) != SSH_OK) { err = "Terminal key unreadable"; break; }
-        if (ssh_userauth_publickey(session, nullptr, key) != SSH_AUTH_SUCCESS) {
+        if (authPublicKey(session, 0, terminalKey, "jump") != SSH_AUTH_SUCCESS) {
             Serial.printf("jump: %s@%s refused key: %s\n", jumpUser.c_str(), helperHost.c_str(), ssh_get_error(session));
             err = helperName + " refused jump login"; break;
         }
@@ -1142,7 +1264,7 @@ static void terminalTask(void *) {
         if (!session) { message = "Not enough memory for SSH"; break; }
         long timeout = 10;
         if (ssh_options_set(session, SSH_OPTIONS_HOST, terminalActiveHost.c_str()) != SSH_OK ||
-            ssh_options_set(session, SSH_OPTIONS_USER, terminalUser.c_str()) != SSH_OK ||
+            ssh_options_set(session, SSH_OPTIONS_USER, sessionUser.c_str()) != SSH_OK ||
             ssh_options_set(session, SSH_OPTIONS_HOSTKEYS, "ssh-ed25519") != SSH_OK ||
             ssh_options_set(session, SSH_OPTIONS_PORT, &terminalPort) != SSH_OK ||
             ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeout) != SSH_OK) break;
@@ -1178,15 +1300,8 @@ static void terminalTask(void *) {
         // (PAM) instead of the plain password method.
         int auth = ssh_userauth_none(session, nullptr);
         int methods = auth == SSH_AUTH_SUCCESS ? 0 : ssh_userauth_list(session, nullptr);
-        if (auth != SSH_AUTH_SUCCESS && !terminalKey.isEmpty() && (methods & SSH_AUTH_METHOD_PUBLICKEY)) {
-            ssh_key key = nullptr;
-            if (ssh_pki_import_privkey_base64(terminalKey.c_str(), nullptr, nullptr, nullptr, &key) == SSH_OK) {
-                auth = ssh_userauth_publickey(session, nullptr, key);
-                ssh_key_free(key);
-                Serial.printf("ssh terminal key login as %s: %s\n", terminalUser.c_str(),
-                    auth == SSH_AUTH_SUCCESS ? "ok" : ssh_get_error(session));
-            } else Serial.println("ssh terminal key could not be loaded");
-        }
+        if (auth != SSH_AUTH_SUCCESS && (!terminalKey.isEmpty() || gateAccess.active()) && (methods & SSH_AUTH_METHOD_PUBLICKEY))
+            auth = authPublicKey(session, 0, terminalKey, "terminal");
         if (auth != SSH_AUTH_SUCCESS && (methods & SSH_AUTH_METHOD_PASSWORD))
             auth = ssh_userauth_password(session, nullptr, terminalPassword.c_str());
         if (auth != SSH_AUTH_SUCCESS && (methods & SSH_AUTH_METHOD_INTERACTIVE)) {
@@ -1199,7 +1314,7 @@ static void terminalTask(void *) {
             }
         }
         if (auth != SSH_AUTH_SUCCESS) {
-            Serial.printf("ssh login as %s failed (methods 0x%x): %s\n", terminalUser.c_str(), methods, ssh_get_error(session));
+            Serial.printf("ssh login as %s failed (methods 0x%x): %s\n", sessionUser.c_str(), methods, ssh_get_error(session));
             message = !terminalKey.isEmpty() && (methods & SSH_AUTH_METHOD_PUBLICKEY) ? "Terminal key not authorised" :
                 (methods & (SSH_AUTH_METHOD_PASSWORD | SSH_AUTH_METHOD_INTERACTIVE)) ?
                 "SSH login rejected" : "Server allows key login only; add terminal key";
@@ -1339,8 +1454,9 @@ static void terminalKeys(const Keyboard_Class::KeysState &keys) {
                     configDoc["terminal_user"] = terminalUser;
                     if (!vault.save(configDoc)) Serial.println("vault: could not save terminal_user");
                 }
-                // With a terminal key there is no password to ask for.
-                if (!terminalKey.isEmpty()) startTerminal();
+                sessionUser = terminalUser;
+                // With a terminal key or a passkey certificate there is no password to ask for.
+                if (!terminalKey.isEmpty() || gateAccess.active()) startTerminal();
                 else terminalMode = TerminalMode::Password;
             } else {
                 terminalPassword = terminalInput;
@@ -1426,10 +1542,7 @@ static void wakeTask(void *) {
         }
         connected = true;
         if (!pinned(session, fingerprint)) { message = "Host key mismatch; wake blocked"; break; }
-        if (ssh_pki_import_privkey_base64(privateKey.c_str(), nullptr, nullptr, nullptr, &key) != SSH_OK) {
-            message = "Cannot load dedicated private key"; break;
-        }
-        if (ssh_userauth_publickey(session, nullptr, key) != SSH_AUTH_SUCCESS) {
+        if (authPublicKey(session, 1, privateKey, "wake") != SSH_AUTH_SUCCESS) {
             Serial.printf("ssh key login as %s failed: %s\n", user.c_str(), ssh_get_error(session));
             message = "SSH key rejected"; break;
         }
@@ -1506,11 +1619,16 @@ static void watchdogProbeTask(void *) {
 // Menu UI (Bruce-style lists: ;/. move, ENTER open, ` or DEL back)
 // ============================================================================
 enum class Screen { Main, Wifi, WifiStatus, NetDetail, Settings, Connections, Display, Security, About };
+static Screen screen = Screen::Main;
+// Phone required and not approved: everything but Wi-Fi settings is covered.
+static bool gateLockScreen() {
+    return gateLocked() && terminalMode == TerminalMode::Off &&
+        screen != Screen::Wifi && screen != Screen::WifiStatus && screen != Screen::NetDetail;
+}
 struct MenuItem {
     String label, value;
     std::function<void()> action;
 };
-static Screen screen = Screen::Main;
 static int menuSelection[9] = {}, menuTop[9] = {};
 static bool fieldEditing = false, fieldNumeric = false;
 static String fieldKey, fieldLabel, fieldInput;
@@ -1654,7 +1772,8 @@ static void startScan() {
 static void startWake(bool thenSsh) {
     bool connected = WiFi.status() == WL_CONNECTED;
     if (!connected) status = "Wi-Fi offline";
-    else if (!watchdogSelected && (host.isEmpty() || privateKey.isEmpty())) status = "No wake key or host";
+    else if (!watchdogSelected && (host.isEmpty() || (privateKey.isEmpty() && !gateConfig.configured))) status = "No wake key or host";
+    else if (!watchdogSelected && backupRoute.usable(vpnWanted(), atHome()) && gateNeedsApproval()) return;
     else if (!backupRoute.usable(vpnWanted(), atHome())) status = "Away VPN not ready yet";
     else if (thenSsh && (!terminalPin.startsWith("SHA256:") || terminalPin.length() != 50)) status = "Set terminal fingerprint first";
     else {
@@ -1670,11 +1789,27 @@ static void startSsh() {
     if (WiFi.status() != WL_CONNECTED) status = "Wi-Fi offline";
     else if (!backupRoute.usable(vpnWanted(), atHome())) status = "Away VPN not ready yet";
     else if (!terminalPin.startsWith("SHA256:") || terminalPin.length() != 50) status = "Set terminal fingerprint first";
+    else if (gateNeedsApproval()) return;
     else {
         watchdogActiveHost = atHome() || vpnWanted() ? watchdogClient.homeHost : watchdogClient.awayHost;
         terminalActiveHost = atHome() || vpnWanted() || watchdogSelected ? terminalHost : terminalAwayHost;
         terminalInput = terminalUser;
         terminalMode = TerminalMode::Username;
+    }
+}
+
+static void startAgentChat() {
+    if (WiFi.status() != WL_CONNECTED) status = "Wi-Fi offline";
+    else if (!backupRoute.usable(vpnWanted(), atHome())) status = "Away VPN not ready yet";
+    else if (!terminalPin.startsWith("SHA256:") || terminalPin.length() != 50) status = "Set terminal fingerprint first";
+    else if (agentUser.isEmpty()) status = "Set the agent user first";
+    else if (gateNeedsApproval()) return;
+    else if (terminalKey.isEmpty() && !gateAccess.active()) status = "Agent Chat needs a key or passkey";
+    else {
+        watchdogActiveHost = atHome() || vpnWanted() ? watchdogClient.homeHost : watchdogClient.awayHost;
+        terminalActiveHost = atHome() || vpnWanted() || watchdogSelected ? terminalHost : terminalAwayHost;
+        sessionUser = agentUser;
+        startTerminal();
     }
 }
 
@@ -1699,6 +1834,7 @@ static std::vector<MenuItem> buildMenu() {
         m.push_back({"Wake", "Wake " + serverName + " via " + helperName + " (W)", [] { startWake(false); }});
         m.push_back({"Wake+SSH", "Wake, wait, then SSH (A)", [] { startWake(true); }});
         m.push_back({"SSH", "Terminal to " + serverName + " (S)", [] { startSsh(); }});
+        m.push_back({"Agent Chat", "AI tools on " + serverName + " (C)", [] { startAgentChat(); }});
         m.push_back({"Settings", online ? "Wi-Fi: " + WiFi.SSID() : String("Wi-Fi offline"), [] { screen = Screen::Settings; }});
         if (vault.unlocked) m.push_back({"Lock", "Restart; PIN needed (L)", [] {
             status = "Locking; PIN needed"; draw(); delay(100); ESP.restart(); }});
@@ -1782,6 +1918,7 @@ static std::vector<MenuItem> buildMenu() {
         m.push_back({serverName + " away", terminalAwayHost, [] { editField("terminal_away_host", serverName + " address away (VPN)", false); }});
         m.push_back({serverName + " port", String(terminalPort), [] { editField("terminal_port", serverName + " SSH port", true); }});
         m.push_back({"SSH user", terminalUser.isEmpty() ? String("ask") : terminalUser, [] { editField("terminal_user", serverName + " user name", false); }});
+        m.push_back({"Agent user", agentUser, [] { editField("agent_user", "Agent Chat user name", false); }});
         m.push_back({helperName + " key", shortFingerprint(fingerprint), [] { status = "Fingerprints: edit wake.json"; }});
         m.push_back({serverName + " key", shortFingerprint(terminalPin), [] { status = "Fingerprints: edit wake.json"; }});
         break;
@@ -1791,6 +1928,15 @@ static std::vector<MenuItem> buildMenu() {
             brightnessLevel = (brightnessLevel + 1) % 4;
             M5Cardputer.Display.setBrightness(BRIGHTNESS[brightnessLevel]); saveUiPrefs(); }});
         m.push_back({"Screen off", DIM_NAME[dimSetting], [] { dimSetting = (dimSetting + 1) % 4; saveUiPrefs(); }});
+        // M5Launcher's boot loader opens Launcher only after a power-on or a
+        // deep-sleep wake (other resets start the app directly), so a short
+        // deep sleep returns to Launcher. Only shown when Launcher is installed.
+        if (esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_TEST, nullptr))
+            m.push_back({"Open Launcher", "Enter there", [] {
+                status = "Launcher: press Enter to stay"; draw(); delay(1200);
+                M5Cardputer.Display.setBrightness(0);
+                esp_sleep_enable_timer_wakeup(100 * 1000);
+                esp_deep_sleep_start(); }});
         break;
     case Screen::Security:
         if (vault.unlocked) {
@@ -1800,6 +1946,28 @@ static std::vector<MenuItem> buildMenu() {
             m.push_back({"New recovery code", "", [] {
                 if (vault.newRecovery(recoveryCode)) { rotatingRecovery = true; clearPassword(vaultInput); vaultMode = VaultMode::ShowRecovery; status = ""; }
                 else status = "Could not create code"; }});
+            if (gateConfig.configured) {
+                m.push_back({"Passkey access", gateAccess.left(), [] {
+                    if (gateAccess.active()) { gateAccess.clear(); status = "Passkey access ended"; return; }
+                    gateSkipped = false; gateNeedsApproval(); }});
+                m.push_back({"Phone required", gateRequired ? "On" : "Off", [] {
+                    if (!gateRequired && !gateCertLoginOk.load()) { status = "First wake or SSH with the pass"; return; }
+                    configDoc["gate_required"] = !gateRequired;
+                    if (!vault.save(configDoc)) { configDoc["gate_required"] = gateRequired; status = "Storage write failed"; return; }
+                    gateRequired = !gateRequired;
+                    status = gateRequired ? "Phone required: saved" : "Phone no longer required"; }});
+                if (!privateKey.isEmpty() || !terminalKey.isEmpty())
+                    m.push_back({"Remove old keys", "", [] {
+                        static uint32_t armedAt = 0;
+                        if (!gateCertLoginOk.load()) { status = "First wake or SSH with the pass"; return; }
+                        if (!armedAt || millis() - armedAt > 5000) { armedAt = millis(); status = "Select again to delete old keys"; return; }
+                        armedAt = 0;
+                        JsonDocument old; old.set(configDoc);
+                        configDoc.remove("wake_private_key"); configDoc.remove("terminal_private_key");
+                        if (!vault.save(configDoc)) { configDoc.set(old); status = "Storage write failed"; return; }
+                        clearPassword(privateKey); clearPassword(terminalKey);
+                        status = "Old keys deleted; press K"; }});
+            }
             m.push_back({"SD backup", "K", [] {
                 status = backupVaultToSd() ? "Encrypted SD backup saved" : "Backup failed; check SD card"; }});
             m.push_back({"Lock & restart", "L", [] {
@@ -1890,8 +2058,8 @@ static void statusFooter(const char *hint) {
 }
 
 // ---- Carousel icons (simple vector drawings, scale with r) --------------------
-enum class Icon { Wake, WakeSsh, Ssh, Settings, Lock };
-static const Icon CAROUSEL_ICON[] = {Icon::Wake, Icon::WakeSsh, Icon::Ssh, Icon::Settings, Icon::Lock};
+enum class Icon { Wake, WakeSsh, Ssh, Agent, Settings, Lock };
+static const Icon CAROUSEL_ICON[] = {Icon::Wake, Icon::WakeSsh, Icon::Ssh, Icon::Agent, Icon::Settings, Icon::Lock};
 
 static void drawPower(int cx, int cy, int r, uint16_t c) {
     auto &d = M5Cardputer.Display;
@@ -1921,6 +2089,15 @@ static void drawIcon(Icon icon, int cx, int cy, int r, uint16_t c) {
         d.fillTriangle(px, py - s, px + s, py, px, py + s, c);
         d.fillTriangle(px, py - s + t * 2, px + s - t * 2, py, px, py + s - t * 2, ui::BG);
         d.fillRect(px + s + 2, py + s - t, s, t, c);
+        break;
+    }
+    case Icon::Agent: {   // speech bubble with three dots
+        int w = r * 2, h = r * 3 / 2, x = cx - r, y = cy - h / 2 - r / 6, t = r / 8 + 1;
+        d.fillRoundRect(x, y, w, h, r / 3, c);
+        d.fillRoundRect(x + t, y + t, w - 2 * t, h - 2 * t, r / 3 - t > 1 ? r / 3 - t : 2, ui::BG);
+        d.fillTriangle(x + r / 2, y + h - t, x + r / 2 + r / 2, y + h - t, x + r / 3, y + h + r / 3, c);
+        d.fillTriangle(x + r / 2 + t, y + h - t - 1, x + r / 2 + r / 2 - t, y + h - t - 1, x + r / 3 + t / 2, y + h + r / 3 - t * 2, ui::BG);
+        for (int k = -1; k <= 1; ++k) d.fillCircle(cx + k * r / 2, y + h / 2, r / 7 + 1, c);
         break;
     }
     case Icon::Settings: {
@@ -2080,6 +2257,7 @@ static void menuKeys(const Keyboard_Class::KeysState &keys) {
         case 'w': case 'W': startWake(false); return;
         case 'a': case 'A': startWake(true); return;
         case 's': case 'S': startSsh(); return;
+        case 'c': case 'C': startAgentChat(); return;
         case 'h': case 'H': startScan(); return;
         case 'r': case 'R': toggleRotation(); return;
         case 'k': case 'K': if (vault.unlocked) status = backupVaultToSd() ? "Encrypted SD backup saved" : "Backup failed; check SD card"; return;
@@ -2189,6 +2367,49 @@ void loop() {
         if (keyEvent) {
             vaultKeys(M5Cardputer.Keyboard.keysState()); draw();
         }
+        delay(20); return;
+    }
+    if (gateAskWhenOnline && !gateFlow.busy() && WiFi.status() == WL_CONNECTED &&
+        backupRoute.usable(vpnWanted(), atHome()) && terminalMode == TerminalMode::Off && !busy) {
+        gateAskWhenOnline = false;
+        gateNeedsApproval(); draw();
+    }
+    if (gateFlow.busy()) {
+        static uint32_t lastDraw = 0;
+        if (gateFlow.state == gate::State::Pending) {
+            gateFlow.tick(gateConfig, gateAccess);
+            if (gateFlow.state == gate::State::Approved) { status = gateFlow.message; lastActivity = millis(); }
+        }
+        if (keyEvent) {
+            auto keys = M5Cardputer.Keyboard.keysState();
+            bool cancel = false, retry = false;
+            for (char c : keys.word) { if (c == '`') cancel = true; if (c == 'r' || c == 'R') retry = true; }
+            if (gateFlow.state == gate::State::Pending && cancel) {
+                gateFlow.cancel();
+                if (gateRequired) status = "Phone approval required";
+                else { gateSkipped = true; status = "Passkey cancelled; stored keys"; }
+            } else if (gateFlow.state != gate::State::Pending && retry) {
+                gateFlow.reset(); gateSkipped = false; gateNeedsApproval();
+            } else if (gateFlow.state != gate::State::Pending && (keys.enter || cancel)) {
+                if (gateFlow.state != gate::State::Approved) { status = gateFlow.message; gateSkipped = !gateRequired; }
+                gateFlow.reset();
+            }
+            draw(); lastDraw = millis();
+        } else if (millis() - lastDraw > 1000) { draw(); lastDraw = millis(); }
+        delay(20); return;
+    }
+    // Phone required: until approved, only Wi-Fi settings are reachable.
+    if (!busy && gateLockScreen()) {
+        if (keyEvent) {
+            auto keys = M5Cardputer.Keyboard.keysState();
+            bool wifi = false, lock = false;
+            for (char c : keys.word) { if (c == 'w' || c == 'W') wifi = true; if (c == 'l' || c == 'L') lock = true; }
+            if (lock) { status = "Locking; PIN needed"; draw(); delay(100); ESP.restart(); }
+            else if (wifi) { screen = Screen::Wifi; status = ""; }
+            else if (keys.enter) gateNeedsApproval();
+        }
+        static uint32_t lockDraw = 0;
+        if (keyEvent || millis() - lockDraw > 1000) { draw(); lockDraw = millis(); }
         delay(20); return;
     }
     if (terminalMode != TerminalMode::Off) {

@@ -1,5 +1,50 @@
 # Changelog
 
+## LabLink 2026.12.10.1
+
+### Passkey gate (optional)
+- **Phone-approved SSH.** With a LabLink Gate on your home network, the
+  Cardputer no longer needs permanent SSH keys. After the PIN it makes a fresh
+  Ed25519 key in RAM, shows a QR code and **4 words**, and you approve on your
+  phone with a passkey. The gate returns OpenSSH certificates for that key
+  (terminal and wake), valid for 1, 8 or 24 hours. A reboot or lock wipes them.
+  See `docs/PASSKEY-GATE.md` and `examples/gate.example.json`.
+- **4-word check.** The device computes the words from its own key (SHA-256,
+  BIP-39 word list) and refuses to continue if the gate's words differ.
+- **TLS** is checked against ISRG Root X1/X2 and the gate's host name; the leaf
+  certificate is not pinned, so renewals keep working. An optional fixed IPv4
+  `address` avoids needing DNS over the VPN.
+- **Phone required** (Settings → Security): after the PIN, only Wi-Fi settings
+  are reachable until the phone approves, and stored keys are never used.
+- **Remove old keys** (Settings → Security): deletes the permanent SSH keys from
+  the vault. Both settings unlock only after one login with a certificate has
+  worked, so you can't lock yourself out by turning them on too early.
+- Logins try the certificate first, then a stored key while your servers still
+  accept it, so you can switch over one server at a time.
+
+### Agent Chat
+- **Agent Chat** on the main menu (`C`) opens SSH to a dedicated account whose
+  only command is a menu of the AI command-line tools installed there: Ollama
+  (with a model list), Claude Code, OpenCode, Gemini CLI, Codex CLI, Grok CLI,
+  GitHub Copilot CLI, Aider and others. No AI code or API key is on the
+  device. Server setup and the menu script: `docs/AGENT-CHAT.md`,
+  `examples/agent-chat.sh`. New setting: Connections → Agent user.
+
+### Launcher
+- **Open Launcher** (Settings → Display). M5Launcher's boot loader opens
+  Launcher only after a real power-on or a wake from deep sleep, so this item
+  sleeps for a moment and wakes into Launcher. Press Enter during the countdown.
+  Without it: unplug USB, switch off and on, press Enter. (With USB connected,
+  switching off is not a power-on.)
+- Launcher names each app after its file, and installing from SD always adds a
+  new app. Install the app image as `LabLink.bin`, then delete the old entry.
+  Settings and the vault are kept: they live outside the app.
+
+### Tools
+- `tools/check_recovery_code.py`: check which recovery code opens an SD backup
+  (`wake.vault`) on a computer. The code is read at a hidden prompt and never
+  printed or stored; only "opens" / "does not open" is shown.
+
 ## LabLink 2026.12.10
 
 A cleaner look, in the style of the LabLink logo.
