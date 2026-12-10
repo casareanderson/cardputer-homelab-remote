@@ -57,6 +57,22 @@ Run these as an administrator on the server LabLink's terminal connects to.
   `~agent-chat/.agent-chat.env`. Ollama has no login of its own, so allow its
   port only from the server, not from the Cardputer or the rest of the network.
 
+## Showing only some tools
+The menu lists every known tool it finds on the PATH, including ones installed
+system-wide for other users. To list only the ones you choose, set
+`AGENT_CHAT_ONLY` in `~agent-chat/.agent-chat.env` to their commands,
+space-separated:
+
+```sh
+AGENT_CHAT_ONLY="ollama"            # Ollama only
+AGENT_CHAT_ONLY="ollama claude"     # Ollama and Claude Code
+```
+
+It also applies to your own entries in `~agent-chat/.agent-chat` (matched by
+the first word of the command). Make the env file owned by root and readable
+by the account (`chown root:agent-chat`, mode `640`) so the tools it runs can't
+change the list.
+
 ## Adding other tools
 Add lines to `~agent-chat/.agent-chat` as `Label=command args`, for example
 `Local Llama=llama-cli -m /models/model.gguf -cnv`. A tool appears only if its

@@ -25,11 +25,11 @@ and confirmed in the servers' SSH logs:
   the helper (wake CA).
 - **Phone required** was switched on after that first certificate login, and
   the wake that followed used the certificate.
+- **Remove old keys** deleted the stored SSH keys from the vault.
+- **Open Launcher** returned to M5Launcher through the deep-sleep wake.
+- Installing from Launcher as **`LabLink.bin`** (the app listed as "LabLink").
 
-**Not yet confirmed on hardware** (to be added when the owner confirms):
-**Remove old keys**, **Open Launcher** (deep sleep into M5Launcher), installing
-from Launcher as **`LabLink.bin`**, and **Agent Chat**. The jump route is still
-not tested on hardware.
+**Not yet tested on hardware:** **Agent Chat** and the jump route.
 
 Release build for this entry (10 December 2026, same virtualenv and toolchain as
 2026.12.10: Python 3.13.5, PlatformIO 6.2.0, Espressif32 6.7.0, Arduino-ESP32

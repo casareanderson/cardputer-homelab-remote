@@ -29,6 +29,8 @@
   GitHub Copilot CLI, Aider and others. No AI code or API key is on the
   device. Server setup and the menu script: `docs/AGENT-CHAT.md`,
   `examples/agent-chat.sh`. New setting: Connections → Agent user.
+- `AGENT_CHAT_ONLY` in the account's `.agent-chat.env` lists only the tools you
+  name (for example `AGENT_CHAT_ONLY="ollama"`), even if others are installed.
 
 ### Launcher
 - **Open Launcher** (Settings → Display). M5Launcher's boot loader opens

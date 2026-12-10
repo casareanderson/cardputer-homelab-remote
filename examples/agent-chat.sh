@@ -11,6 +11,9 @@
 # Add your own tools, one per line, in ~/.agent-chat as:   Label=command args
 # Ollama on another machine: set OLLAMA_HOST in ~/.agent-chat.env
 # (for example OLLAMA_HOST=http://192.0.2.30:11434).
+# Only some tools: set AGENT_CHAT_ONLY in ~/.agent-chat.env to the commands to
+# list, space-separated (for example AGENT_CHAT_ONLY="ollama" or "ollama claude").
+# Everything else installed on the PATH is then left out.
 
 PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.bun/bin:$HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
 export PATH
@@ -22,6 +25,13 @@ mkdir -p "$WORK" && cd "$WORK" || exit 1
 # Ctrl-C stops the running tool and comes back here (a handler, not an
 # ignore, so the tools still receive it).
 trap ':' INT
+
+# AGENT_CHAT_ONLY (space-separated commands): when set, list only those.
+only() {
+    [ -n "${AGENT_CHAT_ONLY:-}" ] || return 0
+    case " $AGENT_CHAT_ONLY " in *" $1 "*) return 0 ;; esac
+    return 1
+}
 
 # Label|command (first word must be installed to be shown)
 KNOWN='Claude Code|claude
@@ -38,11 +48,11 @@ llm chat|llm chat'
 
 list_tools() {
     printf '%s\n' "$KNOWN" | while IFS='|' read -r label cmd; do
-        command -v "${cmd%% *}" >/dev/null 2>&1 && printf '%s|%s\n' "$label" "$cmd"
+        only "${cmd%% *}" && command -v "${cmd%% *}" >/dev/null 2>&1 && printf '%s|%s\n' "$label" "$cmd"
     done
     if [ -f "$HOME/.agent-chat" ]; then
         grep -v '^[[:space:]]*#' "$HOME/.agent-chat" | grep '=' | while IFS='=' read -r label cmd; do
-            command -v "${cmd%% *}" >/dev/null 2>&1 && printf '%s|%s\n' "$label" "$cmd"
+            only "${cmd%% *}" && command -v "${cmd%% *}" >/dev/null 2>&1 && printf '%s|%s\n' "$label" "$cmd"
         done
     fi
 }
@@ -68,7 +78,7 @@ pick_ollama_model() {
 while :; do
     clear
     tools=$(list_tools)
-    command -v ollama >/dev/null 2>&1 && has_ollama=1 || has_ollama=
+    only ollama && command -v ollama >/dev/null 2>&1 && has_ollama=1 || has_ollama=
     printf 'AGENT CHAT\n'
     i=0
     if [ -n "$has_ollama" ]; then i=1; printf ' 1  Ollama (local)\n'; fi
