@@ -93,8 +93,9 @@ The full boundary and its limits are in [SECURITY.md](SECURITY.md).
 ## Installing
 
 **With M5Launcher (recommended).**
-1. Rename `cardputer-app-preserves-vault.bin` to **`LabLink.bin`** and copy it
-   to the SD card. Launcher names each app after its file.
+1. Download **`LabLink.bin`** from the release and copy it to the SD card.
+   Launcher names each app after its file. (`LabLink.bin` is byte-identical to
+   `cardputer-app-preserves-vault.bin`; both are in `SHA256SUMS`.)
 2. In Launcher, choose **SD**, then `LabLink.bin`, then install.
 3. To update later, install the new `LabLink.bin` the same way, then delete the
    old LabLink entry in Launcher. Your settings and vault are kept: they live

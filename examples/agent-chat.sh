@@ -14,6 +14,7 @@
 
 PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.bun/bin:$HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
 export PATH
+# shellcheck source=/dev/null  # the owner's file, read at run time
 [ -f "$HOME/.agent-chat.env" ] && . "$HOME/.agent-chat.env"
 WORK="${AGENT_CHAT_DIR:-$HOME/work}"
 mkdir -p "$WORK" && cd "$WORK" || exit 1

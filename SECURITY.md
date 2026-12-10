@@ -9,6 +9,37 @@ nor the recovery code is stored or hard-coded. After 10 wrong PINs the PIN slot
 is erased and only the recovery code opens the vault; the attempt counter is
 written before each try, so cutting power does not reset it.
 
+## Passkey gate (optional, LabLink 2026.12.10.1)
+
+With a gate configured (`docs/PASSKEY-GATE.md`), SSH access no longer depends on
+keys stored on the device:
+
+- **RAM-only key and certificates.** After the PIN, LabLink makes a fresh
+  Ed25519 key pair in RAM and asks the gate for OpenSSH certificates. The key,
+  the certificates and the one-time poll secret are never written to flash or
+  SD; a lock, a reboot or "Passkey access" (ending it early) wipes them.
+  Certificates expire on their own after 1, 8 or 24 hours, and the gate's
+  revocation list stops them sooner.
+- **Phone approval with a 4-word check.** Every certificate needs the owner's
+  passkey on the phone. The device computes four BIP-39 words from its own key
+  (SHA-256 of the key blob) and refuses to continue if the gate's words differ,
+  so a swapped key or a different gate can't be approved by mistake.
+- **TLS to the gate** is checked against ISRG Root X1 (X2 as a spare) and the
+  gate's host name. The leaf certificate is not pinned, so renewals keep
+  working; an optional fixed IPv4 address avoids DNS over the VPN without
+  skipping the host-name check.
+- **Phone required** (Settings > Security): after the PIN, only Wi-Fi settings
+  are reachable until the phone approves, and stored keys are never used.
+- **Remove old keys** (Settings > Security) deletes the permanent SSH keys from
+  the vault. Both settings unlock only after one certificate login has worked.
+- **Limit:** the Wi-Fi passwords and the VPN key must be readable before the
+  phone can be asked, so they stay protected by the PIN only, with the physical
+  access limit below. Restrict what the device's VPN peer can reach on your
+  router to the gate and SSH.
+- **The gate's CA keys** sign every certificate. They belong on the gate only,
+  with an encrypted offline backup. If the gate is down, the device can't log
+  in: keep another way into your servers.
+
 ## Honest limit: physical access
 
 Flash encryption and secure boot are **not** enabled on the Cardputer. They are
@@ -17,7 +48,8 @@ This means someone who has the device can read the flash and try every PIN
 offline; the 10-try limit only applies on the device itself. An 8-12 digit PIN
 does not survive that.
 
-So treat every key stored on the device as revocable:
+So treat every key stored on the device as revocable (with the passkey gate
+and "Remove old keys", there are no SSH keys on the device to steal):
 
 - Use dedicated keys for LabLink only, and remove them from `authorized_keys`
   (and rotate the bridge shared key) if the device is lost.

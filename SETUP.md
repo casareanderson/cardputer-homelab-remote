@@ -75,7 +75,9 @@ with an existing key. Then copy `wake.json`, `wake_key.pem` and (optionally)
 
 1. LabLink reads the files and creates the encrypted vault.
 2. It shows a **recovery code as a QR code** once. Scan it with your phone and
-   keep it in a password manager. It opens the vault if the PIN is lost.
+   keep it in a password manager. It opens the vault if the PIN is lost. To
+   confirm you have it, type the code's **last 4 characters** and press Enter;
+   LabLink continues only if they match.
 3. Choose a **PIN of 8-12 digits** and type it again. The PIN is needed at
    every boot.
 4. The plaintext `wake.json` and key files are deleted from the card once the
@@ -106,6 +108,16 @@ PIN vault (new recovery code, new PIN).
 | `away_vpn` | `auto`, `off` | `auto` | `cardputer_wake_wg` build only: start the away VPN on non-home Wi-Fi. See [Away VPN](#away-vpn-experimental). |
 
 Most fields can also be edited on the device under Settings.
+
+## Passkey gate (optional)
+
+Instead of permanent SSH keys, LabLink can ask a small service on your home
+network (the gate) for short-lived OpenSSH certificates, approved on your phone
+with a passkey for 1, 8 or 24 hours. Put your gate's details in `/gate.json`
+(from `examples/gate.example.json`); LabLink seals it into the vault at the next
+unlock. Once one certificate login has worked, Settings > Security offers
+**Phone required** and **Remove old keys**. Full setup, server changes and
+security notes: [docs/PASSKEY-GATE.md](docs/PASSKEY-GATE.md).
 
 ## Controls
 
@@ -183,9 +195,11 @@ It is not part of the release image.
 
 Release assets have deliberately different names:
 
-- `cardputer-app-preserves-vault.bin`: application only. **This is the file to
-  install from M5Launcher.** Over USB it is written at `0x10000`. It preserves NVS
-  (the vault) when updating a device with this build's existing partition map.
+- `LabLink.bin`: **the file to install from M5Launcher.** The same bytes as
+  `cardputer-app-preserves-vault.bin`, named so Launcher lists it as "LabLink".
+- `cardputer-app-preserves-vault.bin`: application only, for a USB flash. Over
+  USB it is written at `0x10000`. It preserves NVS (the vault) when updating a
+  device with this build's existing partition map.
 - `cardputer-factory-clears-vault.bin`: merged bootloader, partitions, boot metadata
   and application, for a **USB flash** at `0x0`. It replaces everything on the
   device, M5Launcher included. **This particular merged image clears the
@@ -199,8 +213,9 @@ built-in USB link.
 
 ### Install with M5Launcher
 
-Put the app image (`cardputer-app-preserves-vault.bin`) on the SD card and install
-it from M5Launcher's SD menu. Launcher and the saved vault stay as they are.
+Put `LabLink.bin` on the SD card and install it from M5Launcher's SD menu.
+Launcher and the saved vault stay as they are. Installing from SD always adds a
+new entry: delete the old LabLink entry afterwards.
 
 Don't install `cardputer-factory-clears-vault.bin` from Launcher: it is the full
 image for a USB flash at `0x0`, replaces Launcher and erases the saved vault. If

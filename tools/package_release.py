@@ -44,6 +44,10 @@ def main():
     app = dest / "cardputer-app-preserves-vault.bin"
     factory = dest / "cardputer-factory-clears-vault.bin"
     shutil.copy2(build / "firmware.bin", app)
+    # The same app image under the name M5Launcher shows ("LabLink"): Launcher names
+    # each app after its file. Byte-identical to the preserves-vault image.
+    launcher = dest / "LabLink.bin"
+    shutil.copy2(app, launcher)
     shutil.copy2(build / "firmware.elf", dest / "cardputer.elf")
     packages = Path(metadata["cxx_path"]).parent.parent.parent
     esptool = packages / "tool-esptoolpy/esptool.py"
@@ -123,7 +127,8 @@ def main():
     metadata_path.unlink()
     files = sorted(p for p in dest.iterdir() if p.is_file() and p.name != "SHA256SUMS")
     (dest / "SHA256SUMS").write_text("".join(sha256(p) + "  " + p.name + "\n" for p in files))
-    print("Packaged application, merged factory image, flash map, link materials and checksums.")
+    assert launcher.read_bytes() == app.read_bytes(), "LabLink.bin differs from the app image"
+    print("Packaged application (also as LabLink.bin), merged factory image, flash map, link materials and checksums.")
     print("Factory image overwrites NVS/vault; app-only requires the matching existing layout.")
 
 
