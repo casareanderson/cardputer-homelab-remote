@@ -24,8 +24,10 @@ accompanies:
 - `build/` — relinkable object files, static archives, `firmware.elf`,
   `firmware.map`, `firmware.bin` and the merged flash image parts;
 - `library-sources/` — the exact PlatformIO library sources pinned by
-  `platformio.ini` (M5Cardputer, M5Unified, M5GFX, IRremote, ArduinoJson,
-  LibSSH-ESP32);
+  `platformio.ini` for the release environment `cardputer_wake` (M5Cardputer,
+  M5Unified, M5GFX, IRremote, ArduinoJson, LibSSH-ESP32). The experimental
+  `cardputer_wake_wg` build adds WireGuard-ESP32, which is not part of the
+  release image or this archive;
 - `arduino-core-source/` — the exact Arduino-ESP32 core, library and variant
   sources (`boards.txt`, `cores/`, `libraries/`, `variants/`, `package.json`,
   `platform.txt`) from framework-arduinoespressif32 3.20016.0 (arduino-esp32
@@ -46,8 +48,8 @@ the application.
 
 | Component | Version | Upstream | Licence | Notice (in `licenses/`) | Notice SHA-256 |
 |---|---|---|---|---|---|
-| M5Cardputer (incl. its bundled Adafruit_TCA8418 driver) | 1.1.1 | https://github.com/m5stack/M5Cardputer | MIT. Declared by the bundled driver and by the SPDX header in `src/M5Cardputer.h`: `SPDX-FileCopyrightText: 2025 M5Stack Technology CO LTD`, `SPDX-License-Identifier: MIT`. The library package itself ships no `LICENSE` file. | licenses/M5Cardputer-1.1.1-MIT.txt | d757a285d30d7b01797d46dce22b04c97342ee4752e539227cf75fcc79c873bf |
-| Adafruit_TCA8418 (bundled inside M5Cardputer 1.1.1 under `src/utility/Adafruit_TCA8418`) | upstream 2019 | https://github.com/adafruit/Adafruit_TCA8418 | BSD 3-Clause. The M5Cardputer package omits `license.txt` though the sources say "BSD license (see license.txt)"; the full notice is restored from the upstream Adafruit_TCA8418 repository. | licenses/Adafruit_TCA8418-BSD-3-Clause.txt | 39dfc394bfd96f038e4629076ecf0a094275473fac1cafe45b25420978d4a320 |
+| M5Cardputer (incl. its bundled Adafruit_TCA8418 driver) | 1.2.0 (git tag `1.2.0`, commit `2d4fa66`) | https://github.com/m5stack/M5Cardputer | MIT. Declared by the bundled driver and by the SPDX header in `src/M5Cardputer.h`: `SPDX-FileCopyrightText: 2025 M5Stack Technology CO LTD`, `SPDX-License-Identifier: MIT`. The library package itself ships no `LICENSE` file. Pinned from Git (`https://github.com/m5stack/M5Cardputer.git#1.2.0`); the tag's `library.json` still reads `1.1.1` upstream. | licenses/M5Cardputer-1.2.0-MIT.txt | e4a1da58c693886e7cb228e10fb3545d6a1be8c1df2c286c044eac23b739d178 |
+| Adafruit_TCA8418 (still bundled inside M5Cardputer 1.2.0 under `src/utility/Adafruit_TCA8418`, unchanged from 1.1.1) | upstream 2019 | https://github.com/adafruit/Adafruit_TCA8418 | BSD 3-Clause. The M5Cardputer package omits `license.txt` though the sources say "BSD license (see license.txt)"; the full notice is restored from the upstream Adafruit_TCA8418 repository. | licenses/Adafruit_TCA8418-BSD-3-Clause.txt | 39dfc394bfd96f038e4629076ecf0a094275473fac1cafe45b25420978d4a320 |
 | M5Unified | 0.3.1 | https://github.com/m5stack/M5Unified | MIT | licenses/M5Unified-0.3.1-MIT.txt | 44611d917bece311f5c8eeffce83d8bf9e9ca3f815d262f694ff4a7996af50ea |
 | M5GFX | 0.3.1 | https://github.com/m5stack/M5GFX | MIT | licenses/M5GFX-0.3.1-MIT.txt | 2076614535b2a8ea22d46dc9c5469a924e1a726e9d81a7cb2723a5e9833fe7a3 |
 | M5GFX GFXFF fonts (FreeSans/FreeSerif/FreeMono/TomThumb headers; linked into the firmware) | 0.3.1 | https://github.com/m5stack/M5GFX (`src/lgfx/Fonts/GFXFF/license.txt`) | BSD (Adafruit/GFX font licence) | licenses/M5GFX-0.3.1-GFXFF-BSD.txt | 3e7bede50526352926c2283e640f2823d9f9f2165d1852044c4fb1bbac283106 |
@@ -57,6 +59,8 @@ the application.
 | ArduinoJson | 7.4.2 | https://github.com/bblanchon/ArduinoJson | MIT | licenses/ArduinoJson-7.4.2-MIT.txt | ebba0906d6c8b3daa8a1b59acb2d3a416485dd77fc10f6dd4c9ed2cbe467ee2d |
 | LibSSH-ESP32 (libssh port; LGPL, static link, relink materials shipped) | 5.10.0 | https://github.com/ewpa/LibSSH-ESP32 | LGPL-2.1 (full text in its `COPYING`) | licenses/LibSSH-ESP32-5.10.0-LGPL-2.1.txt | 1656186e951db1c010a8485481fa94587f7e53a26d24976bef97945ad0c4df5a |
 | LibSSH-ESP32 bundled BSD parts (Markus Friedl) | 5.10.0 | https://github.com/ewpa/LibSSH-ESP32 (`BSD` file) | BSD 2-Clause | licenses/LibSSH-ESP32-5.10.0-BSD-subcomponents.txt | f04f01c07086d8be53c88c51405a03fdba19582cb1981a3bd810ee9eacc20624 |
+| WireGuard-ESP32 (experimental `cardputer_wake_wg` build only; not linked into the release image) | 0.1.5 | https://github.com/ciniml/WireGuard-ESP32-Arduino | BSD 3-Clause (its `LICENSE`). Bundled `src/crypto/refc` code: BLAKE2s taken from RFC 7693 and poly1305-donna ("public domain or MIT"), neither with a separate notice file; X25519 under MIT, below. | licenses/WireGuard-ESP32-0.1.5-BSD-3-Clause.txt | 57531bba731560c54d38053c6206551fadb1910ca91f4c3c9b12ea1827ad2fbb |
+| WireGuard-ESP32 bundled X25519 (STROBE, Cryptography Research; `cardputer_wake_wg` only) | 0.1.5 | https://github.com/ciniml/WireGuard-ESP32-Arduino (`src/crypto/refc/x25519-license.txt`) | MIT | licenses/WireGuard-ESP32-0.1.5-x25519-MIT.txt | b1d6ece4743d0b02df2710a9c87d7120d0cac43112168c2197926c0b5a04034c |
 | Arduino-ESP32 core (framework-arduinoespressif32 3.20016.0; LGPL, static link, relink materials and core source shipped) | 2.0.16 | https://github.com/espressif/arduino-esp32 | LGPL-2.1-or-later. Notice in `cores/esp32/Arduino.h`: "This library is free software; you can redistribute it and/or modify it under the terms of the GNU Lesser General Public License ... version 2.1 of the License, or (at your option) any later version." Canonical full LGPL-2.1 text: `LGPL-2.1.txt`. | licenses/Arduino-ESP32-2.0.16-LGPL-2.1-or-later.txt; licenses/LGPL-2.1.txt | 9a50e867bd8d0f479691476c11cde9bf518ff90618f275ce241d9115e4e15573; 20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95 |
 | Arduino-ESP32 bundled BLE library | 2.0.16 | https://github.com/espressif/arduino-esp32 (`libraries/BLE/LICENSE`) | Apache-2.0 (its `LICENSE` carries the "Copyright 2017 Neil Kolban" appendix) | licenses/Arduino-ESP32-BLE-Apache-2.0.txt | 7d8319b3fa758be565e482754bc39b191853d68b030ff6e5fbc0c0b4cd18db6c |
 | Arduino-ESP32 bundled libb64 (`cores/esp32/libb64`) | 2.0.16 | https://github.com/espressif/arduino-esp32 (`cores/esp32/libb64/LICENSE`) | Public Domain (Copyright-Only Dedication) | licenses/Arduino-ESP32-libb64-PublicDomain.txt | 834b7afa1b3c40289a3be775d3625016be1c0d7ea7a4a26c1eb207f53dc961d8 |

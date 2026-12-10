@@ -22,7 +22,7 @@ valid shell but disable password/keyboard-interactive SSH login. Restrict its
 dedicated public key in `authorized_keys` with:
 
 ```
-restrict,command="/usr/local/bin/cardputer-wake-command" ssh-rsa YOUR-DEDICATED-PUBLIC-KEY
+restrict,command="/usr/local/bin/cardputer-wake-command" ssh-ed25519 YOUR-DEDICATED-PUBLIC-KEY
 ```
 
 The root-owned wrapper sets fixed target values and invokes `--manual`. It
@@ -44,45 +44,178 @@ configuration. It disables the admin web server. Build and verify the exact
 ESPHome/ESP-IDF versions recorded in `VALIDATION.md` before deploying to hardware.
 Do not flash an SDK compile-check application as watchdog firmware.
 
-## Provision the handheld
+## Keys
+
+Use **Ed25519 keys in OpenSSH format**. This libssh build can't read PEM
+`EC PRIVATE KEY` files, and earlier instructions here that made RSA PEM keys
+(`-m PEM`) are replaced. Make each dedicated key with:
+
+```sh
+ssh-keygen -t ed25519 -N '' -C lablink-wake -f wake_key.pem          # helper (wake) key
+ssh-keygen -t ed25519 -N '' -C lablink-terminal -f terminal_key.pem  # server SSH key (optional)
+```
+
+The file names are just names: the content is OpenSSH format. Install each
+`.pub` key with the restrictions in this file. Without `terminal_key.pem` the
+SSH screen falls back to a password.
+
+## Provision the handheld (first boot)
 
 Copy `examples/wake.example.json` to private `wake.json`. Replace every address,
 SSID, password, username and pin. Obtain host fingerprints through a trusted
-channel. The helper private key is supplied to the sealing tool, not committed.
+channel.
 
 ```sh
 python tools/prepare_watchdog_bridge.py wake.json --watchdog-dir watchdog --host YOUR-LAN-BRIDGE --away-host YOUR-ROUTED-BRIDGE
-ssh-keygen -t rsa -b 3072 -m PEM -N '' -f wake_key.pem
-python tools/seal_config.py wake.json --key wake_key.pem --output wake.vault
 ```
 
-The first command creates a random shared key privately and refuses a mismatch
-with an existing key. Install the generated `.pub` key on the helper using the
-restrictions above. The PEM file is a temporary plaintext dedicated key; the
-sealing command encrypts it with the Wi-Fi/route configuration using a strong
-passphrase read interactively. Put only the encrypted vault on
-a FAT32 SD card for first setup. Remove plaintext provisioning files and keys
-after successful import; verify the SD contents yourself. Back up the encrypted
-vault with `K` and store the passphrase separately.
+That command creates a random shared key privately and refuses a mismatch
+with an existing key. Then copy `wake.json`, `wake_key.pem` and (optionally)
+`terminal_key.pem` to a FAT32 SD card and start the Cardputer:
+
+1. LabLink reads the files and creates the encrypted vault.
+2. It shows a **recovery code as a QR code** once. Scan it with your phone and
+   keep it in a password manager. It opens the vault if the PIN is lost.
+3. Choose a **PIN of 8-12 digits** and type it again. The PIN is needed at
+   every boot.
+4. The plaintext `wake.json` and key files are deleted from the card once the
+   vault is saved. Check the card yourself afterwards.
+
+Keys can also be added later: with the vault unlocked, put `/wake_key.pem` or
+`/terminal_key.pem` on the SD card. LabLink imports the key into the vault and
+deletes the file from the card.
+
+10 wrong PINs erase the PIN slot; the recovery code still works. Change the
+PIN, issue a new recovery code and set auto-lock (5/10/30 min) from
+Settings > Security. `K` writes an encrypted backup (`wake.vault`) to the SD
+card. If you lose both the PIN and the recovery code, the only way back is to
+wipe and provision again.
+
+Existing passphrase vaults keep working: a `wake.vault` made with
+`tools/seal_config.py` is imported once with its passphrase and converted to a
+PIN vault (new recovery code, new PIN).
+
+### Optional config fields
+
+| Field | Values | Default | Meaning |
+|---|---|---|---|
+| `server_name` | text | `Server` | Name shown on screen for the machine you wake and SSH into. |
+| `helper_name` | text | `Helper` | Name shown on screen for the always-on helper. |
+| `terminal_route` | `auto`, `direct`, `jump` | `auto` | How SSH reaches the server: `direct`, through the helper (`jump`), or direct first with the jump as fallback (`auto`). See [Jump route](#jump-route). |
+| `jump_user` | user name | `cardputer-jump` | Restricted account on the helper used for the jump route. |
+| `away_vpn` | `auto`, `off` | `auto` | `cardputer_wake_wg` build only: start the away VPN on non-home Wi-Fi. See [Away VPN](#away-vpn-experimental). |
+
+Most fields can also be edited on the device under Settings.
+
+## Controls
+
+The main screen is an icon carousel: Wake, Wake+SSH, SSH, Settings, Lock.
+`,` and `/` move, ENTER selects. Shortcuts: `W` wake, `A` wake then SSH,
+`S` SSH (was `T`), `H` Wi-Fi scan, `R` rotate, `L` lock, `K` SD backup.
+Wi-Fi is under Settings.
+
+## Wi-Fi
+
+Settings > Wi-Fi lists the saved networks. Each one has its own page:
+
+- **Connect now** (or **Turn off** while connected);
+- **Auto-join** on/off;
+- **Password** to change it;
+- **Forget**.
+
+**Scan & join** works like a phone. ENTER joins the exact access point in the
+list straight away, without a second scan, so a phone hotspot that stops
+advertising can still be joined. A new network asks **"Home network? Y/N"**.
+No means away, so the away VPN can start on it. Failed joins say why on screen
+("wrong password?", "not found"). The password is shown while you type it.
+
+The picker scans without blocking, joins a specific access point, skips access
+points that reject the password and remembers the one that worked, so joins
+usually take 1-4 s.
+
+## Jump route
+
+If the server can't be reached directly, LabLink can SSH to the helper as a
+restricted `jump_user` and open a forwarded channel to the server. The server's
+own host key is still checked through the tunnel, so the helper only relays
+encrypted traffic. The jump login uses the terminal key (`terminal_key.pem`)
+and checks the helper's pinned host key (`host_fingerprint`, Ed25519).
+
+On the helper, create the account (for example `cardputer-jump`) with login by
+key only, and restrict its key line in `authorized_keys` to forwarding to the
+server's SSH port:
+
+```
+restrict,port-forwarding,permitopen="192.0.2.20:22",command="/bin/false" ssh-ed25519 YOUR-TERMINAL-PUBLIC-KEY
+```
+
+Use your server's numeric address and SSH port (`terminal_host` and
+`terminal_port`) in `permitopen`. Set `terminal_route` to `jump` to always use
+it, or leave `auto`. The jump route has not been tested on hardware yet.
+
+## Away VPN (experimental)
+
+The separate `cardputer_wake_wg` build adds direct WireGuard to a home router.
+It is not part of the release image.
+
+- It starts automatically on Wi-Fi that is neither a home network nor the
+  travel router (for example a phone hotspot), unless `away_vpn` is `off`.
+  The status line shows "Away VPN connected" once the server has answered.
+- Import the profile once: with the vault unlocked, put `/backup_wg.json` on
+  the SD card. LabLink seals it into the vault and deletes it from the card.
+
+  ```json
+  {
+    "address": "192.0.2.50",
+    "private_key": "BASE64-DEVICE-PRIVATE-KEY",
+    "public_key": "BASE64-ROUTER-PUBLIC-KEY",
+    "endpoint": "vpn.example.net",
+    "port": 51820
+  }
+  ```
+
+- Servers see the device's VPN address (`address` above), so allow it in sshd
+  `AllowUsers` (for example `AllowUsers youruser@192.0.2.50`) and in the key's
+  `from=` list.
+- WireGuard needs a reachable endpoint; it does not bypass CGNAT by itself.
 
 ## Firmware updates
 
 Release assets have deliberately different names:
 
-- `cardputer-app-preserves-vault.bin`: application only, written at `0x10000`.
-  It preserves NVS when updating a device with this build's existing partition map.
+- `cardputer-app-preserves-vault.bin`: application only. **This is the file to
+  install from M5Launcher.** Over USB it is written at `0x10000`. It preserves NVS
+  (the vault) when updating a device with this build's existing partition map.
 - `cardputer-factory-clears-vault.bin`: merged bootloader, partitions, boot metadata
-  and application, written at `0x0`. **This particular merged image clears the
+  and application, for a **USB flash** at `0x0`. It replaces everything on the
+  device, M5Launcher included. **This particular merged image clears the
   credential vault.** Packaging verifies that its NVS range (`0x9000`–`0xdfff`)
-  contains erased bytes. You must provision again afterwards.
+  contains erased bytes. Afterwards LabLink restores from an SD backup
+  (`wake.vault`, made with `K`) using the recovery code, or you provision again.
 
-The NVS partition holds the encrypted vault blob (44-byte CPVAULT1 header + plaintext
-payload + 16-byte GCM tag). ESP-IDF commits an NVS update by writing the new value
+Upload settings for the Cardputer ADV are already in `platformio.ini`:
+`upload_speed = 115200` and `--no-stub`. Faster settings dropped the ADV's
+built-in USB link.
+
+### Install with M5Launcher
+
+Put the app image (`cardputer-app-preserves-vault.bin`) on the SD card and install
+it from M5Launcher's SD menu. Launcher and the saved vault stay as they are.
+
+Don't install `cardputer-factory-clears-vault.bin` from Launcher: it is the full
+image for a USB flash at `0x0`, replaces Launcher and erases the saved vault. If
+you do flash it over USB, first press `K` for an encrypted SD backup and keep the
+recovery code. On the next boot LabLink finds `wake.vault` on the card and
+restores from it: enter the recovery code, then choose a new PIN.
+
+The NVS partition holds the encrypted vault blob (24-byte CPVAULT2 header + plaintext
+payload + 16-byte GCM tag; legacy CPVAULT1 passphrase vaults use a 44-byte header)
+next to the wrapped PIN and recovery-code key slots. ESP-IDF commits an NVS update by writing the new value
 before recycling the old one, so each commit writes roughly two blobs simultaneously —
 the reliable ceiling is therefore **below half the partition**. With a 20 KiB NVS
 partition (`0x9000/0x5000`) we enforce:
 
-- **Write ceiling — `maxPlaintext = 7 168` B.** Total blob 7 228 bytes (= 44+7 168+16).
+- **Write ceiling — `maxPlaintext = 7 168` B.** Total blob 7 208 bytes (= 24+7 168+16).
   New or updated configurations must stay below this limit. Saving a larger blob
   fails-closed with "Storage write failed" / "Internal storage full/write failed".
 - **Read/legacy ceiling — `maxPlaintextLegacy = 12 288` B.** Total blob 12 348 bytes
@@ -112,5 +245,6 @@ licence audit must approve the final contents before publication.
 The public release must never include your provisioned watchdog binary: its
 user-specific keys and webhook credentials are embedded in the private build.
 If a device is lost, revoke its SSH key and rotate the bridge shared key on both
-ends. A forgotten vault passphrase requires wiping and reprovisioning; there is
-no recovery backdoor.
+ends. A forgotten PIN is replaced using the recovery code. If both the PIN and
+the recovery code are lost, the vault has to be wiped and provisioned again;
+there is no recovery backdoor.

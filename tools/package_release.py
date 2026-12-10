@@ -82,9 +82,9 @@ def main():
     # nor Python caches or any provisioned secret that is gitignored.
     def archive_filter(info):
         name = Path(info.name).name
-        if name.endswith(".d") or name.startswith(".sconsign") or name == "idedata.json":
+        if name.endswith(".d") or name.startswith(".sconsign") or name in ("idedata.json", "firmware.map"):
             return None
-        if name == "__pycache__" or name.endswith(".pyc"):
+        if name == ".git" or name == "__pycache__" or name.endswith(".pyc"):
             return None
         if name in ("site_config.h", "secrets.yaml", "bridge-key.yaml", "wake.json") \
                 or name.endswith(".pem") or name.endswith(".vault"):
