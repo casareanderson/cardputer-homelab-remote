@@ -1,5 +1,26 @@
 # Changelog
 
+## LabLink 2026.12.10
+
+A cleaner look, in the style of the LabLink logo.
+
+- **Black and white.** White on black, grey for hints and secondary text.
+  Colour now carries meaning only: green when something worked (saved,
+  connected, reachable), red when it didn't (failed, invalid, offline).
+- **Bold monospace** for titles, menu rows, the carousel and PIN entry, like
+  the logo's wordmark; the small built-in font for detail.
+- **Inverted selection.** The chosen row is a white bar with black text, on
+  every list. Confirmations ("ENTER=yes") show as an inverted footer.
+- **Header** shows the Wi-Fi name with a green/red dot and a small padlock
+  when storage is encrypted.
+- **Boot logo** redrawn in black and white.
+- **Wi-Fi network list now scrolls**; long lists used to run off the screen.
+- **Packaging fix.** Earlier notes called the full image the Launcher image;
+  installing it over Launcher replaced Launcher and could wipe settings.
+  Install from Launcher with `cardputer-app-preserves-vault.bin`.
+- **Away VPN status** in the footer: "Away VPN connected" once the WireGuard
+  handshake completes, "Away VPN up; waiting for server" until then.
+
 ## LabLink 2026.12.09
 
 The Cardputer firmware is now called **LabLink** and has been tested on a
@@ -52,11 +73,11 @@ SSH to the server.
 ### Build and flash
 - Upload uses `upload_speed = 115200` and `--no-stub`; faster settings dropped
   the Cardputer ADV's built-in USB link.
-- For M5Launcher, install the merged image (`*-launcher.bin`, offset 0x0)
-  from SD. Make an SD backup (**K**) and keep the recovery code first: a full
-  flash may erase the vault.
-
-### Away VPN (experimental: `cardputer_wake_wg`)
+- **Two images.** `cardputer-app-preserves-vault.bin` is the app only: install it from
+  M5Launcher, which keeps Launcher and your settings. `cardputer-factory-clears-vault.bin`
+  is the full image for a USB flash at offset 0x0; it replaces everything on the
+  device, Launcher included, and can erase saved settings. Make an encrypted
+  SD backup (**K**) and keep your recovery code before using it.
 - Direct WireGuard to a home router, started automatically on non-home
   Wi-Fi (for example a phone hotspot). Tested on hardware: the tunnel comes
   up and SSH reaches the server through it. The status line shows whether

@@ -57,7 +57,7 @@ static String terminalRoute = "auto", jumpUser = "cardputer-jump";
 // helper that sends the wake packet and relays the jump. Set in the config.
 static String serverName = "Server", helperName = "Helper";
 static constexpr const char *APP_NAME = "LabLink";
-static constexpr const char *APP_VERSION = "2026.12.09";
+static constexpr const char *APP_VERSION = "2026.12.10";
 static unsigned int terminalPort = 22;
 static uint8_t terminalFontSize = 1;
 static std::atomic<unsigned int> terminalDimensions{40u << 16 | 13u};
@@ -267,60 +267,97 @@ static uint16_t terminalColor(uint8_t value) {
     return (r >> 3) << 11 | (g >> 2) << 5 | b >> 3;
 }
 
+// ---- LabLink look: black and white, bold monospace like the logo -------------
+// Colour carries meaning only: green = it worked, red = it didn't. Everything
+// else is white on black, secondary text grey, and the selection is inverted.
+namespace ui {
+constexpr uint16_t BG = 0x0000, INK = 0xFFFF, DIM = 0x8410, LINE = 0x31A6, OK = 0x07E0, BAD = 0xF800;
+static void body() { M5Cardputer.Display.setFont(&fonts::Font0); M5Cardputer.Display.setTextSize(1); }
+static void bold() { M5Cardputer.Display.setFont(&fonts::FreeMonoBold9pt7b); M5Cardputer.Display.setTextSize(1); }
+static void big() { M5Cardputer.Display.setFont(&fonts::FreeMonoBold12pt7b); M5Cardputer.Display.setTextSize(1); }
+// Font0 has no bold: draw twice, one pixel apart.
+static void strong(int x, int y, const String &s, uint16_t c, uint16_t bg = BG) {
+    auto &d = M5Cardputer.Display;
+    body(); d.setTextColor(c, bg); d.setCursor(x, y); d.print(s);
+    d.setTextColor(c); d.setCursor(x + 1, y); d.print(s);
+}
+static void text(int x, int y, const String &s, uint16_t c = INK) {
+    auto &d = M5Cardputer.Display; d.setTextColor(c, BG); d.setCursor(x, y); d.print(s);
+}
+// Status line colour from the message itself.
+static uint16_t tone(const String &s) {
+    String m = s; m.toLowerCase();
+    static const char *neutral[] = {"unchanged", "kept", "cancel", "not encrypted"};
+    static const char *bad[] = {"fail", "invalid", "missing", "cannot", "could not", "not enough", "doesn't", "differ",
+        "erased", "check ", "not ready", "not configured", "not verified", "offline", "oversized", "duplicate", "maximum",
+        "wrong", "refused", "denied", "timed out", "no answer", "not found", "not saved", "must ", "error", "tries left"};
+    static const char *good[] = {"saved", "changed", "pin set", "connected", "reachable", "awake", "sent", "done",
+        "unlocked", "joined", "imported", "forgot "};
+    for (auto w : neutral) if (m.indexOf(w) >= 0) return INK;
+    if (m.startsWith("no ")) return BAD;
+    for (auto w : bad) if (m.indexOf(w) >= 0) return BAD;
+    if (m.indexOf("waiting") >= 0) return INK;
+    for (auto w : good) if (m.indexOf(w) >= 0) return OK;
+    return INK;
+}
+}  // namespace ui
+
 static void drawHeader(const String &title);
+static void drawFooter(const String &text, uint16_t colour);
 static void drawMenu();
 static void draw() {
     auto &d = M5Cardputer.Display;
-    d.fillScreen(BLACK);
+    d.fillScreen(ui::BG);
     d.setCursor(0, 0);
-    d.setFont(&fonts::Font0);
+    ui::body();
+    const int L = 4;   // left margin
     if (vaultMode != VaultMode::Off) {
-        d.setTextSize(1); d.setTextColor(WHITE);
         if (vaultMode == VaultMode::ShowRecovery) {
             String shown = CredentialVault::formatCode(recoveryCode);
             d.qrcode(shown, 110, 2, 128, 3);
-            d.setTextColor(YELLOW); d.println("RECOVERY CODE"); d.setTextColor(WHITE);
-            for (int i = 0; i < 4; ++i) d.println(shown.substring(i * 10, i * 10 + 9));
-            d.println(); d.println("Scan or copy into"); d.println("password manager.");
-            d.println("Type last 4 chars:");
-            d.setTextColor(GREEN); d.println(vaultInput); d.setTextColor(WHITE);
-            d.println(status);
+            ui::strong(L, 4, "RECOVERY CODE", ui::INK);
+            ui::body();
+            for (int i = 0; i < 4; ++i) ui::text(L, 18 + i * 10, shown.substring(i * 10, i * 10 + 9));
+            ui::text(L, 62, "Scan or copy into", ui::DIM);
+            ui::text(L, 72, "password manager.", ui::DIM);
+            ui::text(L, 88, "Type last 4 chars:");
+            ui::bold(); ui::text(L, 98, vaultInput + "_");
+            ui::body(); ui::text(L, 124, status, ui::tone(status));
             return;
         }
         const bool importV1 = vaultMode == VaultMode::Import && CredentialVault::isV1Blob(importVault);
-        d.setTextSize(2); d.setTextColor(GREEN);
-        d.println(vaultMode == VaultMode::Unlock ? "Enter PIN" : vaultMode == VaultMode::CheckPin ? "Current PIN" :
+        ui::bold();
+        ui::text(L, 6, vaultMode == VaultMode::Unlock ? "Enter PIN" : vaultMode == VaultMode::CheckPin ? "Current PIN" :
             vaultMode == VaultMode::NewPin ? "New PIN" : vaultMode == VaultMode::ConfirmPin ? "Repeat PIN" :
             vaultMode == VaultMode::Legacy || importV1 ? "Passphrase" : "Recovery code");
-        d.setTextSize(1); d.setTextColor(WHITE);
-        if (vaultMode == VaultMode::NewPin) d.println("8-12 digits; 10+ is much stronger");
-        if (vaultMode == VaultMode::Import) d.println("Import wake.vault from SD");
-        if (vaultMode == VaultMode::Legacy) d.println("Old vault; converted to PIN next");
-        d.println();
+        ui::body();
+        const char *sub = vaultMode == VaultMode::NewPin ? "8-12 digits; 10+ is much stronger" :
+            vaultMode == VaultMode::Import ? "Import wake.vault from SD" :
+            vaultMode == VaultMode::Legacy ? "Old vault; converted to PIN next" : "";
+        if (*sub) ui::text(L, 28, sub, ui::DIM);
         bool secret = vaultMode != VaultMode::Recovery && !(vaultMode == VaultMode::Import && !importV1);
         String shown;
         for (size_t i = 0; i < vaultInput.length(); ++i) shown += secret ? '*' : vaultInput[i];
-        d.setTextSize(2); d.println(shown); d.setTextSize(1);
-        d.println(); d.println(status);
+        ui::big(); ui::text(L, 46, shown + "_");
+        ui::body();
+        int y = 84;
+        if (!status.isEmpty()) { ui::text(L, y, status, ui::tone(status)); y += 12; }
         if (vaultMode == VaultMode::Unlock) {
             uint8_t fails = vault.failures();
-            if (fails) d.printf("%d tries left before PIN is erased\n", int(CredentialVault::maxPinFailures - fails));
-            d.println("ENTER: unlock  Fn+R: recovery code");
-        } else d.println(vaultFromSdPlaintext || changingPin ? "ENTER: next  Fn+Q: cancel" : "ENTER: next");
+            if (fails) ui::text(L, y, String(int(CredentialVault::maxPinFailures - fails)) + " tries left before PIN is erased", ui::BAD);
+            drawFooter("ENTER unlock   Fn+R recovery code", ui::DIM);
+        } else drawFooter(vaultFromSdPlaintext || changingPin ? "ENTER next   Fn+Q cancel" : "ENTER next", ui::DIM);
         return;
     }
     if (terminalMode != TerminalMode::Off) {
-        d.setTextSize(1);
-        d.setTextColor(WHITE);
         if (terminalMode == TerminalMode::Username || terminalMode == TerminalMode::Password) {
-            d.println("SSH: " + terminalActiveHost);
-            d.println(terminalMode == TerminalMode::Username ? "Username:" : "Password (not saved):");
+            drawHeader("SSH " + terminalActiveHost);
+            const bool pw = terminalMode == TerminalMode::Password;
+            ui::text(L, 24, pw ? "Password (not saved)" : "Username", ui::DIM);
             String shown;
-            if (terminalMode == TerminalMode::Password) {
-                for (size_t i = 0; i < terminalInput.length(); ++i) shown += '*';
-            } else shown = terminalInput;
-            d.println(shown);
-            d.println("ENTER: next   Fn+Q: cancel");
+            if (pw) { for (size_t i = 0; i < terminalInput.length(); ++i) shown += '*'; } else shown = terminalInput;
+            ui::big(); ui::text(L, 40, shown + "_"); ui::body();
+            drawFooter("ENTER next   Fn+Q cancel", ui::DIM);
         } else {
             d.setTextSize(terminalFontSize);
             for (int r = 0; r < terminalScreen.rows; ++r) {
@@ -336,56 +373,54 @@ static void draw() {
                     d.write(cell.ch);
                 }
             }
-            d.setTextSize(1); d.setTextColor(WHITE, BLACK); d.setCursor(0, 112);
+            d.setTextSize(1); d.setTextColor(ui::DIM, ui::BG); d.setCursor(0, 112);
             if (terminalScreen.reviewOffset) d.println("History: Fn+U/D scroll; ENTER: live");
             else d.println(terminalMode == TerminalMode::Closed ? "SSH closed. ENTER: home" : "Fn: Q close F font U/D history R rotate");
         }
         return;
     }
-    if (scanState == ScanState::ShowList || wifiEdit != WifiEdit::None) {
-        drawHeader(scanState == ScanState::ShowList ? (scanForHotspot ? "Choose hotspot" : "Choose Wi-Fi") : "Wi-Fi setup");
-        d.setCursor(0, 18); d.setTextSize(1);
-    }
     if (scanState == ScanState::ShowList) {
-        d.setTextColor(YELLOW);
-        d.println(" ;/. move  ENTER pick  H rescan  ` back");
-        d.setTextColor(WHITE);
-        if (scanCount <= 0) d.println(" No networks found; H rescans");
-        for (int i = 0; i <= scanCount && i <= MAX_SCAN; ++i) {
-            d.setTextColor(i == selectedIndex ? GREEN : i == scanCount ? CYAN : WHITE);
-            String row = (i == selectedIndex ? " > " : "   ") + (i == scanCount ? String("[Type network name]") : scanSsids[i]);
-            if (i < scanCount && netKind(scanSsids[i]) >= 0) row += " *";
-            int y = d.getCursorY();
-            d.println(row);
-            if (i < scanCount) {
+        drawHeader(scanForHotspot ? "Choose hotspot" : "Choose Wi-Fi");
+        const int top = 17, rowH = 11, visible = (d.height() - 13 - top) / rowH, rows = scanCount + 1;
+        int first = selectedIndex >= visible ? selectedIndex - visible + 1 : 0;
+        if (scanCount <= 0) ui::text(L, top + 2 + rowH, "No networks found; H rescans", ui::DIM);
+        for (int k = 0; k < visible && first + k < rows && first + k <= MAX_SCAN; ++k) {
+            const int i = first + k, y = top + k * rowH;
+            const bool chosen = i == selectedIndex, typed = i == scanCount;
+            const uint16_t fg = chosen ? ui::BG : typed ? ui::DIM : ui::INK, bg = chosen ? ui::INK : ui::BG;
+            if (chosen) d.fillRect(2, y, d.width() - 4, rowH - 1, ui::INK);
+            String row = typed ? String("+ Type network name") : scanSsids[i];
+            if (!typed && netKind(scanSsids[i]) >= 0) row += " *";
+            d.setTextColor(fg, bg); d.setCursor(L + 2, y + 1); d.print(row);
+            if (!typed) {
                 String sig = String(scanRssi[i]);
-                d.setCursor(d.width() - 4 - d.textWidth(sig), y); d.print(sig);
-                d.setCursor(0, y + 8);
+                d.setTextColor(chosen ? ui::BG : ui::DIM, bg);
+                d.setCursor(d.width() - 6 - d.textWidth(sig), y + 1); d.print(sig);
             }
         }
+        drawFooter("; . move  ENTER pick  H rescan  ` back", ui::DIM);
         return;
     }
     if (wifiEdit != WifiEdit::None) {
-        d.setTextColor(YELLOW);
+        drawHeader("Wi-Fi setup");
         if (wifiEdit == WifiEdit::AskHome) {
-            d.println("Is this your home network?");
-            d.setTextColor(CYAN); d.setTextSize(2); d.println(nextSsid); d.setTextSize(1);
-            d.setTextColor(WHITE); d.println();
-            d.println("Y  yes: home, no VPN needed");
-            d.println("N  no: away (hotspot, hotel...)");
-            d.println("   the away VPN can start");
-            d.println(); d.setTextColor(0x7BEF); d.println("` cancel");
+            ui::text(L, 20, "Is this your home network?", ui::DIM);
+            ui::bold(); ui::text(L, 32, nextSsid); ui::body();
+            ui::strong(L, 62, "Y", ui::INK); ui::text(L + 14, 62, "home: no VPN needed");
+            ui::strong(L, 78, "N", ui::INK); ui::text(L + 14, 78, "away: hotspot, hotel...");
+            ui::text(L + 14, 88, "the away VPN can start", ui::DIM);
+            drawFooter("Y / N   ` cancel", ui::DIM);
             return;
         }
         const char *kind = editingHome ? "Home" : editingHotspot ? "Phone hotspot" : "Travel router";
-        if (wifiEdit == WifiEdit::Ssid) d.printf("Step 1 of 2: %s Wi-Fi name\n", kind);
+        if (wifiEdit == WifiEdit::Ssid) ui::text(L, 22, String("Step 1 of 2: ") + kind + " Wi-Fi name", ui::DIM);
         else {
-            d.printf("Step 2 of 2: password for\n");
-            d.setTextColor(CYAN); d.println(nextSsid); d.setTextColor(YELLOW);
+            ui::text(L, 22, "Step 2 of 2: password for", ui::DIM);
+            ui::strong(L, 34, nextSsid, ui::INK);
         }
         // Shown in clear: a typo is the commonest reason a join fails.
-        d.setTextColor(WHITE); d.setTextSize(2); d.print(wifiInput); d.println('_'); d.setTextSize(1);
-        d.println(); d.println(wifiEdit == WifiEdit::Ssid ? "ENTER: next   DEL: erase   ` cancel" : "ENTER: save   DEL: erase   ` cancel");
+        ui::bold(); ui::text(L, 52, wifiInput + "_"); ui::body();
+        drawFooter(wifiEdit == WifiEdit::Ssid ? "ENTER next   DEL erase   ` cancel" : "ENTER save   DEL erase   ` cancel", ui::DIM);
         return;
     }
     drawMenu();
@@ -1813,33 +1848,50 @@ static std::vector<String> infoLines() {
     return l;
 }
 
-static constexpr uint16_t UI_ACCENT = 0x04DF, UI_HEADER = 0x10A2, UI_SELECT = 0x0B2F;
-
 static void drawHeader(const String &title) {
     auto &d = M5Cardputer.Display;
-    d.fillRect(0, 0, d.width(), 14, UI_HEADER);
-    d.setTextSize(1); d.setTextColor(WHITE, UI_HEADER);
-    d.setCursor(4, 3); d.print(title);
-    String right = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("no Wi-Fi");
-    if (vault.unlocked) right = "* " + right;
-    d.setTextColor(WiFi.status() == WL_CONNECTED ? GREEN : ORANGE, UI_HEADER);
-    d.setCursor(d.width() - 4 - d.textWidth(right), 3); d.print(right);
-    d.setTextColor(WHITE, BLACK);
+    d.fillRect(0, 0, d.width(), 14, ui::BG);
+    ui::strong(4, 3, title, ui::INK);
+    ui::body();
+    const bool up = WiFi.status() == WL_CONNECTED;
+    String right = up ? WiFi.SSID() : String("no Wi-Fi");
+    if (right.length() > 16) right = right.substring(0, 15) + "~";
+    const int rx = d.width() - 4 - d.textWidth(right);
+    d.setTextColor(up ? ui::DIM : ui::BAD, ui::BG); d.setCursor(rx, 3); d.print(right);
+    d.fillCircle(rx - 6, 6, 2, up ? ui::OK : ui::BAD);
+    if (vault.unlocked) {   // small padlock: storage is encrypted
+        d.drawRoundRect(rx - 17, 3, 6, 5, 2, ui::DIM); d.fillRect(rx - 18, 6, 8, 5, ui::DIM);
+    }
+    d.drawFastHLine(0, 14, d.width(), ui::LINE);
+    d.setTextColor(ui::INK, ui::BG);
 }
 
+// Footer: key hints in grey, status in its own colour, confirmations inverted.
 static void drawFooter(const String &text, uint16_t colour) {
     auto &d = M5Cardputer.Display;
-    d.fillRect(0, d.height() - 11, d.width(), 11, BLACK);
-    d.drawFastHLine(0, d.height() - 12, d.width(), UI_HEADER);
-    d.setTextSize(1); d.setTextColor(colour, BLACK);
-    d.setCursor(3, d.height() - 9);
-    d.print(text.length() > 39 ? text.substring(0, 39) : text);
+    const int y = d.height() - 11;
+    String t = text.length() > 39 ? text.substring(0, 39) : text;
+    ui::body();
+    if (colour == ui::INK && confirming) {
+        d.fillRect(0, y - 1, d.width(), 12, ui::INK);
+        d.setTextColor(ui::BG, ui::INK); d.setCursor(3, y + 1); d.print(t);
+        return;
+    }
+    d.fillRect(0, y - 1, d.width(), 12, ui::BG);
+    d.drawFastHLine(0, y - 2, d.width(), ui::LINE);
+    d.setTextColor(colour, ui::BG); d.setCursor(3, y + 1); d.print(t);
+}
+
+// The footer for menu screens: what just happened, or else what keys do.
+static void statusFooter(const char *hint) {
+    if (confirming) drawFooter(status + "  ENTER=yes", ui::INK);
+    else if (status.isEmpty() || status == "Starting") drawFooter(hint, ui::DIM);
+    else drawFooter(status, busy ? ui::INK : ui::tone(status));
 }
 
 // ---- Carousel icons (simple vector drawings, scale with r) --------------------
 enum class Icon { Wake, WakeSsh, Ssh, Settings, Lock };
 static const Icon CAROUSEL_ICON[] = {Icon::Wake, Icon::WakeSsh, Icon::Ssh, Icon::Settings, Icon::Lock};
-static const uint16_t CAROUSEL_COLOUR[] = {0x07E8, 0x07FF, 0x04DF, 0xC618, 0xFD20};
 
 static void drawPower(int cx, int cy, int r, uint16_t c) {
     auto &d = M5Cardputer.Display;
@@ -1858,16 +1910,16 @@ static void drawIcon(Icon icon, int cx, int cy, int r, uint16_t c) {
         drawPower(cx - r / 3, cy, r * 2 / 3, c);
         int x = cx + r / 2, h = r / 2, t = r / 6 + 1;
         d.fillTriangle(x, cy - h, x + h, cy, x, cy + h, c);
-        d.fillTriangle(x, cy - h + t * 2, x + h - t * 2, cy, x, cy + h - t * 2, BLACK);
+        d.fillTriangle(x, cy - h + t * 2, x + h - t * 2, cy, x, cy + h - t * 2, ui::BG);
         break;
     }
     case Icon::Ssh: {
         int w = r * 2, h = r * 3 / 2, x = cx - r, y = cy - h / 2, t = r / 8 + 1;
         d.fillRoundRect(x, y, w, h, 4, c);
-        d.fillRoundRect(x + t, y + t + r / 4, w - 2 * t, h - 2 * t - r / 4, 2, BLACK);
+        d.fillRoundRect(x + t, y + t + r / 4, w - 2 * t, h - 2 * t - r / 4, 2, ui::BG);
         int px = x + r / 3, py = cy + r / 8, s = r / 3;
         d.fillTriangle(px, py - s, px + s, py, px, py + s, c);
-        d.fillTriangle(px, py - s + t * 2, px + s - t * 2, py, px, py + s - t * 2, BLACK);
+        d.fillTriangle(px, py - s + t * 2, px + s - t * 2, py, px, py + s - t * 2, ui::BG);
         d.fillRect(px + s + 2, py + s - t, s, t, c);
         break;
     }
@@ -1877,7 +1929,7 @@ static void drawIcon(Icon icon, int cx, int cy, int r, uint16_t c) {
             d.fillCircle(cx + cosf(a) * r * 0.8f, cy + sinf(a) * r * 0.8f, r / 4, c);
         }
         d.fillCircle(cx, cy, r * 3 / 4, c);
-        d.fillCircle(cx, cy, r / 3, BLACK);
+        d.fillCircle(cx, cy, r / 3, ui::BG);
         break;
     }
     case Icon::Lock: {
@@ -1885,8 +1937,8 @@ static void drawIcon(Icon icon, int cx, int cy, int r, uint16_t c) {
         d.fillArc(cx, y, r / 2 - t, r / 2, 180, 360, c);
         d.fillRect(cx - r / 2, y - 1, t, 3, c); d.fillRect(cx + r / 2 - t, y - 1, t, 3, c);
         d.fillRoundRect(x, y, w, h, 4, c);
-        d.fillCircle(cx, y + h / 2 - 2, t, BLACK);
-        d.fillRect(cx - t / 3, y + h / 2 - 2, t * 2 / 3 + 1, h / 3, BLACK);
+        d.fillCircle(cx, y + h / 2 - 2, t, ui::BG);
+        d.fillRect(cx - t / 3, y + h / 2 - 2, t * 2 / 3 + 1, h / 3, ui::BG);
         break;
     }
     }
@@ -1894,61 +1946,65 @@ static void drawIcon(Icon icon, int cx, int cy, int r, uint16_t c) {
 
 static void drawCarousel(const std::vector<MenuItem> &items, int sel) {
     auto &d = M5Cardputer.Display;
-    const int n = items.size(), cx = d.width() / 2, cy = 52;
+    const int n = items.size(), cx = d.width() / 2, cy = 50;
     if (!n) return;
-    // Neighbours: small and dim either side; the selection large in the centre.
+    // Neighbours: small and dark either side; the selection large and white in the centre.
     auto at = [&](int offset) { return ((sel + offset) % n + n) % n; };
-    drawIcon(CAROUSEL_ICON[at(-1)], 38, cy, 13, 0x4208);
-    drawIcon(CAROUSEL_ICON[at(1)], d.width() - 38, cy, 13, 0x4208);
-    drawIcon(CAROUSEL_ICON[sel], cx, cy, 28, CAROUSEL_COLOUR[sel]);
-    d.fillTriangle(6, cy, 13, cy - 7, 13, cy + 7, 0x7BEF);
-    d.fillTriangle(d.width() - 6, cy, d.width() - 13, cy - 7, d.width() - 13, cy + 7, 0x7BEF);
-    d.setTextSize(2); d.setTextColor(WHITE, BLACK);
-    d.setCursor(cx - d.textWidth(items[sel].label) / 2, 88); d.print(items[sel].label);
-    d.setTextSize(1); d.setTextColor(0x7BEF, BLACK);
+    drawIcon(CAROUSEL_ICON[at(-1)], 38, cy, 13, ui::LINE);
+    drawIcon(CAROUSEL_ICON[at(1)], d.width() - 38, cy, 13, ui::LINE);
+    drawIcon(CAROUSEL_ICON[sel], cx, cy, 28, ui::INK);
+    d.fillTriangle(6, cy, 12, cy - 6, 12, cy + 6, ui::DIM);
+    d.fillTriangle(d.width() - 6, cy, d.width() - 12, cy - 6, d.width() - 12, cy + 6, ui::DIM);
+    ui::big(); d.setTextColor(ui::INK, ui::BG);
+    d.setCursor(cx - d.textWidth(items[sel].label) / 2, 84); d.print(items[sel].label);
+    ui::body(); d.setTextColor(ui::DIM, ui::BG);
     const String &hint = items[sel].value;
     d.setCursor(cx - d.textWidth(hint) / 2, 106); d.print(hint);
-    for (int i = 0; i < n; ++i)   // page dots
-        d.fillCircle(cx - (n - 1) * 5 + i * 10, 117, i == sel ? 3 : 2, i == sel ? CAROUSEL_COLOUR[sel] : 0x4208);
+    for (int i = 0; i < n; ++i)   // page marks
+        d.fillRect(cx - (n - 1) * 6 + i * 12 - (i == sel ? 4 : 2), 116, i == sel ? 8 : 4, 2, i == sel ? ui::INK : ui::LINE);
 }
 
-// Boot splash: power symbol inside a terminal frame, the LabLink mark.
+// Boot splash: the LabLink mark in black and white.
 static void drawSplash() {
     auto &d = M5Cardputer.Display;
-    d.fillScreen(BLACK);
-    const int cx = d.width() / 2, cy = 50;
-    d.fillRoundRect(cx - 34, cy - 30, 68, 60, 10, 0x04DF);
-    d.fillRoundRect(cx - 30, cy - 20, 60, 46, 6, BLACK);
-    for (int i = 0; i < 3; ++i) d.fillCircle(cx - 24 + i * 7, cy - 25, 2, BLACK);
-    drawPower(cx, cy + 4, 15, 0x07E8);
-    d.setTextSize(2); d.setTextColor(WHITE, BLACK);
-    d.setCursor(cx - d.textWidth(APP_NAME) / 2, 92); d.print(APP_NAME);
-    d.setTextSize(1); d.setTextColor(0x7BEF, BLACK);
+    d.fillScreen(ui::BG);
+    const int cx = d.width() / 2, cy = 48;
+    d.fillRoundRect(cx - 34, cy - 30, 68, 60, 10, ui::INK);
+    d.fillRoundRect(cx - 30, cy - 20, 60, 46, 6, ui::BG);
+    for (int i = 0; i < 3; ++i) d.fillCircle(cx - 24 + i * 7, cy - 25, 2, ui::BG);
+    drawPower(cx, cy + 4, 15, ui::INK);
+    ui::big(); d.setTextColor(ui::INK, ui::BG);
+    d.setCursor(cx - d.textWidth(APP_NAME) / 2, 86); d.print(APP_NAME);
+    ui::body(); d.setTextColor(ui::DIM, ui::BG);
     String sub = String("wake + ssh  v") + APP_VERSION;
-    d.setCursor(cx - d.textWidth(sub) / 2, 112); d.print(sub);
+    d.setCursor(cx - d.textWidth(sub) / 2, 114); d.print(sub);
 }
 
 static void drawMenu() {
     auto &d = M5Cardputer.Display;
     drawHeader(screenTitle(screen));
-    const int top = 16, bottom = d.height() - 13;
+    const int top = 17, bottom = d.height() - 13, L = 4;
+    ui::body();
     if (fieldEditing) {
-        d.setCursor(4, top + 4); d.setTextSize(1); d.setTextColor(YELLOW); d.print(fieldLabel);
-        d.setCursor(4, top + 20); d.setTextSize(2); d.setTextColor(WHITE); d.print(fieldInput); d.print('_');
-        drawFooter("ENTER save  ` cancel  DEL erase", CYAN);
+        ui::text(L, top + 6, fieldLabel, ui::DIM);
+        ui::bold(); ui::text(L, top + 20, fieldInput + "_"); ui::body();
+        drawFooter("ENTER save   DEL erase   ` cancel", ui::DIM);
         return;
     }
     if (!forgetName.isEmpty()) {
-        d.setCursor(4, top + 8); d.setTextSize(2); d.setTextColor(WHITE);
-        d.println("Forget"); d.setCursor(4, d.getCursorY()); d.setTextColor(YELLOW); d.println(forgetName);
-        drawFooter("ENTER forget   any other key: keep", CYAN);
+        ui::text(L, top + 8, "Forget this network?", ui::DIM);
+        ui::bold(); ui::text(L, top + 22, forgetName); ui::body();
+        drawFooter("ENTER forget   other key: keep", ui::DIM);
         return;
     }
     if (screen == Screen::WifiStatus || screen == Screen::About) {
-        d.setTextSize(1); d.setTextColor(WHITE);
-        int y = top + 2;
-        for (auto &line : infoLines()) { d.setCursor(4, y); d.print(line); y += 11; }
-        drawFooter("` back", CYAN);
+        int y = top + 3;
+        for (auto &line : infoLines()) {   // "Label    value": label grey, value white
+            if (line.length() > 9 && line[8] == ' ') { ui::text(L, y, line.substring(0, 9), ui::DIM); ui::text(L + 54, y, line.substring(9)); }
+            else ui::text(L, y, line);
+            y += 11;
+        }
+        drawFooter("` back", ui::DIM);
         return;
     }
     auto items = buildMenu();
@@ -1956,11 +2012,7 @@ static void drawMenu() {
         int &sel = menuSelection[0];
         if (sel >= int(items.size())) sel = 0;
         drawCarousel(items, sel);
-        String foot = status; uint16_t colour = YELLOW;
-        if (confirming) { foot = status + " ENTER=yes"; colour = ORANGE; }
-        else if (busy) colour = CYAN;
-        else if (foot.isEmpty() || foot == "Starting") { foot = ", / left right   ENTER select"; colour = 0x7BEF; }
-        drawFooter(foot, colour);
+        statusFooter(", / left right   ENTER select");
         return;
     }
     const bool dense = denseScreen(screen);
@@ -1973,24 +2025,21 @@ static void drawMenu() {
         const auto &item = items[first + row];
         const int y = top + row * rowH;
         const bool chosen = first + row == sel;
-        const uint16_t bg = chosen ? UI_SELECT : BLACK;
-        if (chosen) d.fillRoundRect(2, y, d.width() - 4, rowH - 2, 4, bg);
-        d.setTextSize(dense ? 1 : 2); d.setTextColor(chosen ? WHITE : 0xC618, bg);
-        d.setCursor(8, y + (dense ? 2 : 3)); d.print(item.label);
+        const uint16_t bg = chosen ? ui::INK : ui::BG, fg = chosen ? ui::BG : ui::INK;
+        if (chosen) d.fillRect(2, y, d.width() - 4, rowH - 2, ui::INK);
+        if (dense) { ui::body(); d.setTextColor(fg, bg); d.setCursor(8, y + 2); }
+        else { ui::bold(); d.setTextColor(fg, bg); d.setCursor(8, y + 2); }
+        d.print(item.label);
         if (!item.value.isEmpty()) {
-            d.setTextSize(1); d.setTextColor(chosen ? UI_ACCENT : 0x7BEF, bg);
+            ui::body(); d.setTextColor(chosen ? ui::BG : ui::DIM, bg);
             String v = item.value.length() > 18 ? item.value.substring(0, 17) + "~" : item.value;
             d.setCursor(d.width() - 8 - d.textWidth(v), y + (dense ? 2 : 7)); d.print(v);
         }
     }
-    if (first > 0) d.fillTriangle(d.width() - 8, top + 1, d.width() - 12, top + 5, d.width() - 4, top + 5, 0x7BEF);
-    if (first + visible < int(items.size())) d.fillTriangle(d.width() - 8, bottom - 1, d.width() - 12, bottom - 5, d.width() - 4, bottom - 5, 0x7BEF);
-    String foot = status;
-    uint16_t colour = YELLOW;
-    if (confirming) { foot = status + " ENTER=yes"; colour = ORANGE; }
-    else if (busy) colour = CYAN;
-    else if (foot.isEmpty() || foot == "Starting") { foot = screen == Screen::Main ? "W wake  A wake+SSH  S SSH  H Wi-Fi" : "; up  . down  ENTER open  ` back"; colour = 0x7BEF; }
-    drawFooter(foot, colour);
+    ui::body();
+    if (first > 0) d.fillTriangle(d.width() - 8, top + 1, d.width() - 12, top + 5, d.width() - 4, top + 5, ui::DIM);
+    if (first + visible < int(items.size())) d.fillTriangle(d.width() - 8, bottom - 1, d.width() - 12, bottom - 5, d.width() - 4, bottom - 5, ui::DIM);
+    statusFooter("; up  . down  ENTER open  ` back");
 }
 
 static void menuKeys(const Keyboard_Class::KeysState &keys) {
