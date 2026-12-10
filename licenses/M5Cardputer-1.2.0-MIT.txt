@@ -1,4 +1,4 @@
-M5Cardputer 1.1.1
+M5Cardputer 1.2.0 (git tag 1.2.0, commit 2d4fa6646e4e5b47e0af96214b003aa7b15b8d81)
 
 The M5Cardputer library declares its licence in its main header
 (src/M5Cardputer.h) via the following SPDX notice, reproduced verbatim:

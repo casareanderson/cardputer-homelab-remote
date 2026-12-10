@@ -6,8 +6,47 @@ Sanitised candidate published as public release v1.0.0-rc1 on 6 December 2026.
 **Release:** https://github.com/casareanderson/cardputer-homelab-remote/releases/tag/v1.0.0-rc1
 
 This record combines the release-candidate build and review evidence with
-private P4 deployment checks performed on 6 December 2026. It does not claim a
-physical Cardputer test or a complete away-route test.
+private P4 deployment checks performed on 6 December 2026. That record did not
+claim a physical Cardputer test or a complete away-route test; the LabLink
+2026.12.09 entry below adds the Cardputer ADV hardware tests.
+
+## LabLink 2026.12.09 (9 December 2026)
+
+Hardware evidence for the firmware in [CHANGELOG.md](CHANGELOG.md), tested by
+the owner on a **Cardputer ADV**:
+
+- PIN unlock and the recovery QR code (shown once, scanned with a phone).
+- Wi-Fi join in 1-4 s with the new picker.
+- Wake through the helper: the helper answered `ALREADY_AWAKE` for a running
+  server.
+- Key-based SSH to the server (Ed25519, OpenSSH format), with the server's host
+  key pinned.
+- On 10 December, the experimental away VPN (`cardputer_wake_wg`) over a phone
+  hotspot: the tunnel came up and SSH reached the server, which correctly
+  refused the login under its `AllowUsers` rule until the device's VPN address
+  was added.
+
+**Not yet tested on hardware:** the jump route through the helper.
+
+Release build for this entry (10 December 2026, fresh clone, fresh virtualenv
+from `requirements-build.lock`, Python 3.13.5, PlatformIO 6.2.0, Espressif32
+6.7.0, Arduino-ESP32 2.0.16, M5Cardputer 1.2.0 from Git):
+
+- **31 Python tests passed** (`python -m unittest discover -s tools -p 'test_*.py'`).
+- Native terminal ASan/UBSan test passed. The bridge-protocol native test
+  needs mbedTLS headers and is run by CI.
+- `cardputer_wake`: static RAM **71,088 bytes** (21.7%); application
+  **1,460,285 bytes**, 46.4% of the 3,145,728-byte application partition.
+  Application SHA256:
+  `64eedc44bb95ead45276120e3869780012d819040cadd44770769b5dd8b95d01`.
+- `cardputer_wake_wg` (experimental, not a release asset): static RAM
+  **72,256 bytes** (22.1%); application **1,484,261 bytes** (47.2%).
+- `tools/verify_licences.py` verified 22 notice files, including M5Cardputer
+  1.2.0 and WireGuard-ESP32 0.1.5. `tools/package_release.py` checked the flash
+  map (application `0x10000`, factory `0x0`, NVS `0x9000`/`0x5000` erased in the
+  factory image) and wrote `SHA256SUMS`.
+
+The sections below are the earlier v1.0.0-rc1 record.
 
 ## Candidate evidence
 
@@ -58,12 +97,13 @@ Device identifiers, addresses and credentials are intentionally omitted.
 
 ## Remaining hardware tests
 
-- Physical Cardputer UI, wake loop, startup vault and button-to-SSH workflow
-  remain untested; no Cardputer was attached during this work. Do not reboot a
-  server merely to manufacture a wake test.
-- The away route (travel router/VPN or reviewed forward) was not operationally
-  tested. The optional WireGuard code remains unverified and is not the proven
-  away path.
+- At v1.0.0-rc1 the physical Cardputer UI, wake loop, startup vault and
+  button-to-SSH workflow were untested; LabLink 2026.12.09 has since been
+  tested on a Cardputer ADV (see above). Do not reboot a server merely to
+  manufacture a wake test.
+- The away VPN (`cardputer_wake_wg`) was tested over a phone hotspot on
+  10 December 2026; it stays a separate experimental build. The jump route has
+  not been tested on hardware.
 - Vault power-loss recovery and all live-network failure paths were not tested.
 - Licence audit: **addressed in this candidate.** `LICENSE` (MIT) covers the
   owner's code; `licenses/` and `THIRD_PARTY.md` carry the verbatim notices and

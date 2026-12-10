@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>LabLink</title>
+  <rect width="512" height="512" rx="96" fill="#0b0f14"/>
+  <!-- terminal frame -->
+  <rect x="96" y="88" width="320" height="272" rx="44" fill="#0099ff"/>
+  <rect x="120" y="148" width="272" height="188" rx="22" fill="#0b0f14"/>
+  <circle cx="140" cy="118" r="10" fill="#0b0f14"/>
+  <circle cx="172" cy="118" r="10" fill="#0b0f14"/>
+  <circle cx="204" cy="118" r="10" fill="#0b0f14"/>
+  <!-- power symbol -->
+  <path d="M 216 196 A 64 64 0 1 0 296 196" fill="none" stroke="#00fc40" stroke-width="20" stroke-linecap="round"/>
+  <line x1="256" y1="168" x2="256" y2="244" stroke="#00fc40" stroke-width="20" stroke-linecap="round"/>
+  <text x="256" y="440" text-anchor="middle" font-family="Menlo, Consolas, monospace" font-size="72" font-weight="700" fill="#ffffff">LabLink</text>
+</svg>
