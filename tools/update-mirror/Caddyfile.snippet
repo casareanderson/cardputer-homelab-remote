@@ -1,0 +1,9 @@
+# Add inside the gate's site block, OUTSIDE any forward_auth / login rule:
+# devices fetch these without logging in. Read-only static files.
+handle_path /updates/* {
+	root * /srv/lablink-updates
+	header Cache-Control "no-cache"
+	file_server {
+		hide .*
+	}
+}

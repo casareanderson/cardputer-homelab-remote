@@ -1,5 +1,21 @@
 # Changelog
 
+## LabLink 2026.12.11.4
+
+### Updates from a home copy
+- **Settings → Update** checks a home copy of the latest release first: a
+  small mirror next to the passkey gate keeps the signed files and serves them
+  at `https://<gate>/updates/` (see `tools/update-mirror`). At home the
+  1.6 MB download comes over the LAN instead of from GitHub.
+- The home copy is only a faster source, not a trusted one: the same
+  signature, version and SHA-256 checks apply, and the mirror checks them
+  too before it publishes a release. It holds no keys.
+- GitHub stays the fallback. It is used when the home copy is unreachable,
+  when it has nothing newer (it syncs every 30 minutes), and when a download
+  from it fails: the download carries on from GitHub at the same byte.
+- The update messages say which source was used ("home copy" or "GitHub").
+- Devices without a passkey gate set up use GitHub as before.
+
 ## LabLink 2026.12.11.3
 
 ### Updates that finish
