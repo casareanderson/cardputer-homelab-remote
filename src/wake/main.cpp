@@ -21,6 +21,7 @@
 #include "backup_route.h"
 #include "watchdog_client.h"
 #include "gate.h"
+#include "updater.h"
 #include <esp_sleep.h>
 #include <esp_partition.h>
 
@@ -64,7 +65,7 @@ static String terminalRoute = "auto", jumpUser = "cardputer-jump";
 // helper that sends the wake packet and relays the jump. Set in the config.
 static String serverName = "Server", helperName = "Helper";
 static constexpr const char *APP_NAME = "LabLink";
-static constexpr const char *APP_VERSION = "2026.12.10.1";
+static constexpr const char *APP_VERSION = "2026.12.11.2";
 static unsigned int terminalPort = 22;
 static uint8_t terminalFontSize = 1;
 static std::atomic<unsigned int> terminalDimensions{40u << 16 | 13u};
@@ -259,6 +260,7 @@ static String status = "Starting";
 static gate::Config gateConfig;
 static gate::Flow gateFlow;
 static gate::Access gateAccess;
+static updater::Updater updates;          // signed updates from GitHub releases
 static bool gateAskWhenOnline = false;   // ask once the network is up after unlock
 static bool gateSkipped = false;         // owner cancelled: use the stored keys until next unlock
 static bool gateRequired = false;        // vault "gate_required": nothing works until the phone approves
@@ -268,6 +270,84 @@ enum class WifiEdit { None, Ssid, Password, AskHome };
 static WifiEdit wifiEdit = WifiEdit::None;
 static String wifiInput, nextSsid;
 struct Result { char message[96]; bool accepted; bool probe; };
+
+// Jobs for the wake helper (one at a time, guarded by `busy`): wake a
+// machine, fetch its allowlist, or reboot a Proxmox VM. The device only sends
+// names; MACs, VM IDs and the Proxmox token stay on the helper host.
+enum class HelperJob : uint8_t { Wake, List, Reboot, Status };
+static HelperJob helperJob = HelperJob::Wake;
+static String helperTarget, helperLabel;   // empty target: the default machine ("wake-homelab")
+static String helperListReply;             // raw "list" output, read after the result arrives
+struct Target { String name, label; bool vm; };
+static std::vector<Target> targets;        // the helper's allowlist; RAM only, gone at lock
+// Update status per host/guest, from "status". Values are digits or "-".
+struct BoxStatus { String name, label, pending, security, days; bool rebootable, rebootNeeded; };
+static std::vector<BoxStatus> boxes;       // RAM only
+static uint32_t boxesAt = 0;               // millis() when fetched
+
+static bool digitsOrDash(const String &v) {
+    if (v == "-") return true;
+    if (v.isEmpty() || v.length() > 5) return false;
+    for (char c : v) if (c < '0' || c > '9') return false;
+    return true;
+}
+
+// Parse "STATUS 1" / "U name rebootable pending security reboot days label" / "END".
+static bool parseStatus(const String &text, std::vector<BoxStatus> &out) {
+    out.clear();
+    bool header = false, end = false;
+    int start = 0;
+    while (start < int(text.length()) && !end) {
+        int nl = text.indexOf('\n', start);
+        if (nl < 0) nl = text.length();
+        String line = text.substring(start, nl); line.trim(); start = nl + 1;
+        if (line.isEmpty()) continue;
+        if (!header) { if (line != "STATUS 1") return false; header = true; continue; }
+        if (line == "END") { end = true; continue; }
+        if (!line.startsWith("U ") || out.size() >= 24) return false;
+        String f[7]; int pos = 2;
+        for (int i = 0; i < 7; ++i) {
+            int sp = line.indexOf(' ', pos);
+            if (sp < 0) { out.clear(); return false; }
+            f[i] = line.substring(pos, sp); pos = sp + 1;
+        }
+        String label = line.substring(pos);
+        for (char ch : f[0]) if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-')) { out.clear(); return false; }
+        for (char ch : label) if (ch < 32 || ch > 126) { out.clear(); return false; }
+        if (f[0].isEmpty() || f[0].length() > 32 || (f[1] != "0" && f[1] != "1") ||
+            !digitsOrDash(f[2]) || !digitsOrDash(f[3]) || !digitsOrDash(f[5]) ||
+            (f[4] != "0" && f[4] != "1" && f[4] != "-") || label.isEmpty()) { out.clear(); return false; }
+        out.push_back({f[0], label.substring(0, 24), f[2], f[3], f[5], f[1] == "1", f[4] == "1"});
+    }
+    if (!header || !end) out.clear();
+    return header && end;
+}
+
+// Parse "LIST 1" / "M name label" / "V name label" / "END". All or nothing.
+static bool parseTargets(const String &text, std::vector<Target> &out) {
+    out.clear();
+    bool header = false, end = false;
+    int start = 0;
+    while (start < int(text.length()) && !end) {
+        int nl = text.indexOf('\n', start);
+        if (nl < 0) nl = text.length();
+        String line = text.substring(start, nl); line.trim(); start = nl + 1;
+        if (line.isEmpty()) continue;
+        if (!header) { if (line != "LIST 1") return false; header = true; continue; }
+        if (line == "END") { end = true; continue; }
+        if (line.length() < 3 || (line[0] != 'M' && line[0] != 'V') || line[1] != ' ' || out.size() >= 16) return false;
+        int sp = line.indexOf(' ', 2);
+        String name = sp < 0 ? line.substring(2) : line.substring(2, sp);
+        String label = sp < 0 ? name : line.substring(sp + 1);
+        if (name.isEmpty() || name.length() > 32) return false;
+        for (char ch : name) if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-')) return false;
+        for (char ch : label) if (ch < 32 || ch > 126) return false;
+        if (label.length() > 24) label = label.substring(0, 24);
+        out.push_back({name, label, line[0] == 'V'});
+    }
+    if (!header || !end) out.clear();
+    return header && end;
+}
 
 static uint16_t terminalColor(uint8_t value) {
     static const uint16_t ansi[] = {0x0000, 0x8000, 0x0400, 0x8400, 0x0010, 0x8010, 0x0410, 0xC618,
@@ -1547,19 +1627,25 @@ static void wakeTask(void *) {
             message = "SSH key rejected"; break;
         }
         channel = ssh_channel_new(session);
+        String command = helperJob == HelperJob::List ? String("list") :
+            helperJob == HelperJob::Status ? String("status") :
+            helperJob == HelperJob::Reboot ? "reboot " + helperTarget :
+            helperTarget.isEmpty() ? String("wake-homelab") : "wake " + helperTarget;
         if (!channel || ssh_channel_open_session(channel) != SSH_OK ||
-            ssh_channel_request_exec(channel, "wake-homelab") != SSH_OK) {
-            message = "Helper refused wake command"; break;
+            ssh_channel_request_exec(channel, command.c_str()) != SSH_OK) {
+            message = "Helper refused the command"; break;
         }
         ssh_channel_send_eof(channel);
         // Drain both streams. Bound command execution and never interpret missing
         // exit status or a dropped connection as a successful wake.
         uint32_t started = millis();
+        const uint32_t limit = helperJob == HelperJob::Status ? 30000 : 15000;   // status asks several hosts
         char buffer[128];
-        char response[128] = {};
-        size_t used = 0;
+        char response[1536] = {};
+        char errText[96] = {};
+        size_t used = 0, errUsed = 0;
         bool readFailed = false, overflow = false;
-        while (millis() - started < 15000) {
+        while (millis() - started < limit) {
             bool received = false;
             for (int stream = 0; stream < 2; ++stream) {
                 int n = ssh_channel_read_nonblocking(channel, buffer, sizeof(buffer), stream);
@@ -1568,6 +1654,10 @@ static void wakeTask(void *) {
                 if (stream == 0 && n > 0) {
                     if (used + n >= sizeof(response)) overflow = true;
                     else { memcpy(response + used, buffer, n); used += n; }
+                }
+                if (stream == 1 && n > 0) {
+                    size_t k = std::min(size_t(n), sizeof(errText) - 1 - errUsed);
+                    memcpy(errText + errUsed, buffer, k); errUsed += k;
                 }
             }
             // Drain buffered output even when EOF has already arrived.
@@ -1586,18 +1676,35 @@ static void wakeTask(void *) {
                 exitState = ssh_channel_get_exit_state(channel, &exitCode, &exitSignal, nullptr);
                 if (exitState != SSH_AGAIN) break;
                 vTaskDelay(pdMS_TO_TICKS(20));
-            } while (millis() - started < 15000);
+            } while (millis() - started < limit);
         }
         bool successfulExit = exitState == SSH_OK && exitCode == 0 && exitSignal == nullptr;
-        Serial.printf("wake: %s replied '%s' exit=%d/%u eof=%d readFailed=%d\n", activeHost.c_str(), reply.c_str(),
+        Serial.printf("helper: %s replied '%.60s' err='%s' exit=%d/%u eof=%d readFailed=%d\n", activeHost.c_str(), reply.c_str(), errText,
             exitState, unsigned(exitCode), int(ssh_channel_is_eof(channel)), int(readFailed));
         if (exitSignal) ssh_string_free_char(exitSignal);
-        if (readFailed) message = "SSH interrupted; wake unconfirmed";
-        else if (!ssh_channel_is_eof(channel)) message = "Helper timed out; wake unconfirmed";
-        else if (!successfulExit) message = helperName + " failed; wake unconfirmed";
-        else if (!overflow && reply == "WAKE_SENT") { message = "Wake packet sent by " + helperName; result.accepted = true; }
-        else if (!overflow && reply == "ALREADY_AWAKE") { message = serverName + " is already reachable"; result.accepted = true; }
-        else message = "Unexpected reply; wake unconfirmed";
+        String err(errText); err.trim();
+        if (err.indexOf('\n') >= 0) err = err.substring(0, err.indexOf('\n'));
+        const char *what = helperJob == HelperJob::List ? "list" : helperJob == HelperJob::Status ? "status" :
+                           helperJob == HelperJob::Reboot ? "reboot" : "wake";
+        if (readFailed) message = String("SSH interrupted; ") + what + " unconfirmed";
+        else if (!ssh_channel_is_eof(channel)) message = String("Helper timed out; ") + what + " unconfirmed";
+        else if (!successfulExit) {
+            if (err.startsWith("Only wake-homelab is permitted")) message = helperName + " helper needs updating";
+            else if (err == "UNKNOWN_TARGET") message = "Not on " + helperName + "'s list; refresh";
+            else if (err.startsWith("CONFIG_ERROR")) message = helperName + " targets.json is invalid";
+            else if (err == "NOT_RUNNING") message = helperLabel + " is not running";
+            else if (err == "REBOOT_FAILED") message = helperLabel + " refused the reboot";
+            else if (err == "PROXMOX_401" || err == "PROXMOX_403") message = "Proxmox token not allowed";
+            else if (err.startsWith("PROXMOX")) message = "Proxmox: " + err.substring(err.indexOf('_') + 1);
+            else message = helperName + " failed; " + what + " unconfirmed";
+        }
+        else if (overflow) message = String("Reply too long; ") + what + " unconfirmed";
+        else if (helperJob == HelperJob::List && reply.startsWith("LIST 1")) { helperListReply = reply; message = "List received"; result.accepted = true; }
+        else if (helperJob == HelperJob::Status && reply.startsWith("STATUS 1")) { helperListReply = reply; message = "Status received"; result.accepted = true; }
+        else if (helperJob == HelperJob::Reboot && reply == "REBOOT_SENT") { message = "Reboot sent to " + helperLabel; result.accepted = true; }
+        else if (helperJob == HelperJob::Wake && reply == "WAKE_SENT") { message = "Wake packet sent by " + helperName; result.accepted = true; }
+        else if (helperJob == HelperJob::Wake && reply == "ALREADY_AWAKE") { message = helperLabel + " is already reachable"; result.accepted = true; }
+        else message = String("Unexpected reply; ") + what + " unconfirmed";
     } while (false);
     if (channel) ssh_channel_free(channel);
     if (key) ssh_key_free(key);
@@ -1618,7 +1725,7 @@ static void watchdogProbeTask(void *) {
 // ============================================================================
 // Menu UI (Bruce-style lists: ;/. move, ENTER open, ` or DEL back)
 // ============================================================================
-enum class Screen { Main, Wifi, WifiStatus, NetDetail, Settings, Connections, Display, Security, About };
+enum class Screen { Main, Wifi, WifiStatus, NetDetail, Settings, Connections, Display, Security, About, Machines, Updates };
 static Screen screen = Screen::Main;
 // Phone required and not approved: everything but Wi-Fi settings is covered.
 static bool gateLockScreen() {
@@ -1629,7 +1736,7 @@ struct MenuItem {
     String label, value;
     std::function<void()> action;
 };
-static int menuSelection[9] = {}, menuTop[9] = {};
+static int menuSelection[11] = {}, menuTop[11] = {};
 static bool fieldEditing = false, fieldNumeric = false;
 static String fieldKey, fieldLabel, fieldInput;
 static String forgetName;      // network awaiting "Forget" confirmation
@@ -1703,12 +1810,15 @@ static const char *screenTitle(Screen s) {
     case Screen::Display: return "Display";
     case Screen::Security: return "Security";
     case Screen::About: return "About";
+    case Screen::Machines: return "Machines";
+    case Screen::Updates: return "Updates";
     }
     return APP_NAME;
 }
 static Screen parentOf(Screen s) {
     switch (s) {
     case Screen::WifiStatus: case Screen::NetDetail: return Screen::Wifi;
+    case Screen::Updates: return Screen::Machines;
     case Screen::Wifi:
     case Screen::Connections: case Screen::Display: case Screen::Security: case Screen::About: return Screen::Settings;
     default: return Screen::Main;
@@ -1769,7 +1879,52 @@ static void startScan() {
     status = "Scanning nearby Wi-Fi...";
 }
 
+// Start the helper task for the job already chosen (helperJob / helperTarget).
+static void launchHelper() {
+    if (updates.busy()) { status = "Update in progress; try again"; return; }
+    activeHost = (atHome() || vpnWanted()) && !homeHost.isEmpty() ? homeHost : host;
+    status = helperJob == HelperJob::List ? "Asking " + helperName + " for its list..." :
+             helperJob == HelperJob::Status ? String("Asking every box (up to 30 s)...") : String("Connecting securely...");
+    busy = true;
+    if (xTaskCreate(wakeTask, "wake-ssh", 40960, nullptr, 1, nullptr) != pdPASS) {
+        busy = connectAfterWake = false; status = "Not enough memory for SSH task";
+    }
+}
+
+// List, wake a named machine, or reboot a guest through the wake helper.
+// Wake asks for ENTER; reboot needs a deliberate Y.
+static void startHelperJob(HelperJob job, const Target *t) {
+    if (WiFi.status() != WL_CONNECTED) { status = "Wi-Fi offline"; return; }
+    if (watchdogSelected) { status = "Needs the " + helperName + " route, not watchdog"; return; }
+    if (host.isEmpty() || (privateKey.isEmpty() && !gateConfig.configured)) { status = "No wake key or host"; return; }
+    if (!backupRoute.usable(vpnWanted(), atHome())) { status = "Away VPN not ready yet"; return; }
+    if (gateNeedsApproval()) return;
+    helperJob = job; helperTarget = t ? t->name : String(); helperLabel = t ? t->label : serverName;
+    connectAfterWake = false;
+    if (job == HelperJob::List || job == HelperJob::Status) { launchHelper(); return; }
+    confirming = true; confirmAt = millis();
+    status = job == HelperJob::Reboot ? "Reboot " + helperLabel + "? Y = yes" : "Wake " + helperLabel + "? ENTER";
+}
+
+static void openUpdates() {
+    screen = Screen::Updates;
+    if (boxes.empty() && !busy && !watchdogSelected) startHelperJob(HelperJob::Status, nullptr);
+}
+
+static String boxValue(const BoxStatus &b) {
+    if (b.rebootNeeded) return "REBOOT";
+    if (b.pending == "-") return "?";
+    if (b.pending == "0") return "ok";
+    return b.pending + (b.security != "0" && b.security != "-" ? " sec" : " upd");
+}
+
+static void openMachines() {
+    screen = Screen::Machines;
+    if (targets.empty() && !busy && !watchdogSelected) startHelperJob(HelperJob::List, nullptr);
+}
+
 static void startWake(bool thenSsh) {
+    helperJob = HelperJob::Wake; helperTarget = ""; helperLabel = serverName;
     bool connected = WiFi.status() == WL_CONNECTED;
     if (!connected) status = "Wi-Fi offline";
     else if (!watchdogSelected && (host.isEmpty() || (privateKey.isEmpty() && !gateConfig.configured))) status = "No wake key or host";
@@ -1786,7 +1941,8 @@ static void startWake(bool thenSsh) {
 }
 
 static void startSsh() {
-    if (WiFi.status() != WL_CONNECTED) status = "Wi-Fi offline";
+    if (updates.busy()) status = "Update in progress; try again";
+    else if (WiFi.status() != WL_CONNECTED) status = "Wi-Fi offline";
     else if (!backupRoute.usable(vpnWanted(), atHome())) status = "Away VPN not ready yet";
     else if (!terminalPin.startsWith("SHA256:") || terminalPin.length() != 50) status = "Set terminal fingerprint first";
     else if (gateNeedsApproval()) return;
@@ -1799,7 +1955,8 @@ static void startSsh() {
 }
 
 static void startAgentChat() {
-    if (WiFi.status() != WL_CONNECTED) status = "Wi-Fi offline";
+    if (updates.busy()) status = "Update in progress; try again";
+    else if (WiFi.status() != WL_CONNECTED) status = "Wi-Fi offline";
     else if (!backupRoute.usable(vpnWanted(), atHome())) status = "Away VPN not ready yet";
     else if (!terminalPin.startsWith("SHA256:") || terminalPin.length() != 50) status = "Set terminal fingerprint first";
     else if (agentUser.isEmpty()) status = "Set the agent user first";
@@ -1825,19 +1982,91 @@ static String shortFingerprint(const String &fp) {
     return fp.length() > 20 ? fp.substring(7, 19) + "..." : (fp.isEmpty() ? String("not set") : fp);
 }
 
+// M5Launcher's boot loader opens Launcher only after a power-on or a
+// deep-sleep wake (other resets start the app directly), so a short deep
+// sleep returns to Launcher.
+static bool launcherInstalled() {
+    return esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_TEST, nullptr) != nullptr;
+}
+static void openLauncher() {
+    status = "Launcher: press Enter to stay"; draw(); delay(1200);
+    M5Cardputer.Display.setBrightness(0);
+    esp_sleep_enable_timer_wakeup(100 * 1000);
+    esp_deep_sleep_start();
+}
+
+static String updateValue() {
+    switch (updates.state.load()) {
+    case updater::State::Checking: return "checking...";
+    case updater::State::Downloading: {
+        uint32_t t = updates.total.load();
+        return t ? String(uint32_t(uint64_t(updates.done.load()) * 100 / t)) + "%" : String("...");
+    }
+    case updater::State::Available: return "get v" + updates.manifest.version;
+    case updater::State::Saved: return "open Launcher";
+    case updater::State::UpToDate: return "up to date";
+    case updater::State::Failed: return "failed; retry";
+    default: return "check";
+    }
+}
+
+// Check -> (newer, signed) download to SD -> Launcher installs it.
+static void updateAction() {
+    if (updates.busy()) return;
+    if (updates.state.load() == updater::State::Saved) {
+        if (launcherInstalled()) openLauncher(); else status = "Install /LabLink.bin with Launcher";
+        return;
+    }
+    if (WiFi.status() != WL_CONNECTED) { status = "Wi-Fi offline"; return; }
+    if (busy || terminalMode != TerminalMode::Off) { status = "Busy; try again"; return; }
+    if (updates.state.load() == updater::State::Available) {
+        if (!sdAvailable) { SPI.begin(40, 39, 14, 12); sdAvailable = SD.begin(12, SPI, 25000000); }
+        if (!sdAvailable) { status = "Insert the SD card"; return; }
+        updates.startDownload();
+    } else updates.startCheck(APP_VERSION);
+    status = updates.message;
+}
+
 static std::vector<MenuItem> buildMenu() {
     std::vector<MenuItem> m;
     const bool online = WiFi.status() == WL_CONNECTED;
     switch (screen) {
     case Screen::Main:
         // Order must match CAROUSEL_ICON below.
-        m.push_back({"Wake", "Wake " + serverName + " via " + helperName + " (W)", [] { startWake(false); }});
+        m.push_back({"Wake", "Pick a machine; W wakes " + serverName, [] { openMachines(); }});
         m.push_back({"Wake+SSH", "Wake, wait, then SSH (A)", [] { startWake(true); }});
         m.push_back({"SSH", "Terminal to " + serverName + " (S)", [] { startSsh(); }});
         m.push_back({"Agent Chat", "AI tools on " + serverName + " (C)", [] { startAgentChat(); }});
         m.push_back({"Settings", online ? "Wi-Fi: " + WiFi.SSID() : String("Wi-Fi offline"), [] { screen = Screen::Settings; }});
         if (vault.unlocked) m.push_back({"Lock", "Restart; PIN needed (L)", [] {
             status = "Locking; PIN needed"; draw(); delay(100); ESP.restart(); }});
+        break;
+    case Screen::Updates:
+        for (size_t i = 0; i < boxes.size(); ++i) {
+            BoxStatus b = boxes[i];
+            m.push_back({b.label, boxValue(b), [b] {
+                String detail = b.pending == "-" ? String("No answer") :
+                    b.pending + " updates (" + b.security + " security)";
+                if (b.days != "-") detail += ", updated " + b.days + " d ago";
+                if (b.rebootNeeded) detail += "; reboot needed";
+                if (!b.rebootable) { status = detail; return; }
+                Target t{b.name, b.label, true};
+                startHelperJob(HelperJob::Reboot, &t);
+                if (confirming) status = detail + ". Reboot? Y = yes";
+            }});
+        }
+        m.push_back({"Refresh", boxes.empty() ? String("ask every box") :
+                     String((millis() - boxesAt) / 60000) + " min ago", [] { startHelperJob(HelperJob::Status, nullptr); }});
+        break;
+    case Screen::Machines:
+        m.push_back({"Updates", boxes.empty() ? String("check") : String(boxes.size()) + " boxes", [] { openUpdates(); }});
+        if (targets.empty()) m.push_back({"Wake " + serverName, "W", [] { startWake(false); }});
+        for (size_t i = 0; i < targets.size(); ++i) {
+            Target t = targets[i];
+            m.push_back({t.label, t.vm ? "reboot VM" : "wake", [t] {
+                startHelperJob(t.vm ? HelperJob::Reboot : HelperJob::Wake, &t); }});
+        }
+        m.push_back({"Refresh list", "from " + helperName, [] { startHelperJob(HelperJob::List, nullptr); }});
         break;
     case Screen::Wifi:
         m.push_back({"Status", online ? WiFi.SSID() : String("offline"), [] { screen = Screen::WifiStatus; }});
@@ -1903,6 +2132,7 @@ static std::vector<MenuItem> buildMenu() {
         m.push_back({"Connections", "", [] { screen = Screen::Connections; }});
         m.push_back({"Display", "", [] { screen = Screen::Display; }});
         m.push_back({"Security", vault.unlocked ? "PIN" : "off", [] { screen = Screen::Security; }});
+        m.push_back({"Update", updateValue(), [] { updateAction(); }});
         m.push_back({"About", APP_VERSION, [] { screen = Screen::About; }});
         break;
     }
@@ -1928,15 +2158,8 @@ static std::vector<MenuItem> buildMenu() {
             brightnessLevel = (brightnessLevel + 1) % 4;
             M5Cardputer.Display.setBrightness(BRIGHTNESS[brightnessLevel]); saveUiPrefs(); }});
         m.push_back({"Screen off", DIM_NAME[dimSetting], [] { dimSetting = (dimSetting + 1) % 4; saveUiPrefs(); }});
-        // M5Launcher's boot loader opens Launcher only after a power-on or a
-        // deep-sleep wake (other resets start the app directly), so a short
-        // deep sleep returns to Launcher. Only shown when Launcher is installed.
-        if (esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_TEST, nullptr))
-            m.push_back({"Open Launcher", "Enter there", [] {
-                status = "Launcher: press Enter to stay"; draw(); delay(1200);
-                M5Cardputer.Display.setBrightness(0);
-                esp_sleep_enable_timer_wakeup(100 * 1000);
-                esp_deep_sleep_start(); }});
+        // Only shown when Launcher is installed.
+        if (launcherInstalled()) m.push_back({"Open Launcher", "Enter there", [] { openLauncher(); }});
         break;
     case Screen::Security:
         if (vault.unlocked) {
@@ -2435,6 +2658,14 @@ void loop() {
         delay(20);
         return;
     }
+    if (updates.finished.exchange(false)) {
+        status = updates.message;
+        Serial.printf("update: %s\n", updates.message);
+        draw();
+    } else if (updates.busy() && terminalMode == TerminalMode::Off) {
+        static uint32_t lastUpdateDraw = 0;
+        if (millis() - lastUpdateDraw > 700) { lastUpdateDraw = millis(); draw(); }
+    }
     Result result;
     if (results && xQueueReceive(results, &result, 0) == pdTRUE) {
         if (result.probe) {
@@ -2445,8 +2676,25 @@ void loop() {
                 draw(); return;
             }
         } else {
-        Serial.printf("wake: %s (accepted=%d)\n", result.message, int(result.accepted));
+        Serial.printf("helper: %s (accepted=%d)\n", result.message, int(result.accepted));
         busy = false; status = result.message;
+        if (helperJob == HelperJob::List) {
+            std::vector<Target> parsed;
+            if (result.accepted && parseTargets(helperListReply, parsed)) {
+                targets = parsed;
+                status = String(targets.size()) + " on " + helperName + "'s list";
+            } else if (result.accepted) status = "List unreadable";
+            helperListReply = "";
+        } else if (helperJob == HelperJob::Status) {
+            std::vector<BoxStatus> parsed;
+            if (result.accepted && parseStatus(helperListReply, parsed)) {
+                boxes = parsed; boxesAt = millis();
+                int reboots = 0, pending = 0;
+                for (auto &b : boxes) { reboots += b.rebootNeeded; pending += b.pending != "-" && b.pending != "0"; }
+                status = String(pending) + " with updates, " + String(reboots) + " need reboot";
+            } else if (result.accepted) status = "Status unreadable";
+            helperListReply = "";
+        }
         if (connectAfterWake && result.accepted) {
             waitingForSsh = busy = true;
             waitStarted = millis(); lastProbe = millis() - 3000;
@@ -2657,16 +2905,16 @@ void loop() {
             }
         } else if (confirming) {
             confirming = false;
-            if (keys.enter && connected) {
+            bool yes = keys.enter;
+            if (helperJob == HelperJob::Reboot) {   // ENTER alone never reboots
+                yes = false;
+                for (char c : keys.word) if (c == 'y' || c == 'Y') yes = true;
+            }
+            if (yes && connected) {
                 if (!backupRoute.usable(vpnWanted(), atHome())) {
                     status = "Away VPN not ready yet"; draw(); return;
                 }
-                activeHost = (atHome() || vpnWanted()) && !homeHost.isEmpty() ? homeHost : host;
-                status = "Connecting securely...";
-                busy = true;
-                if (xTaskCreate(wakeTask, "wake-ssh", 40960, nullptr, 1, nullptr) != pdPASS) {
-                    busy = connectAfterWake = false; status = "Not enough memory for SSH task";
-                }
+                launchHelper();
             } else { connectAfterWake = false; status = "Cancelled"; }
         } else menuKeys(keys);
         draw();

@@ -1,5 +1,30 @@
 # Changelog
 
+## LabLink 2026.12.11.2
+
+### Signed updates
+- **Settings → Update** checks the latest GitHub release, verifies its
+  `lablink-update.json` against the ECDSA P-256 key built into the firmware
+  (`src/wake/update_key.h`), and accepts only a newer version. It then
+  downloads `LabLink.bin` to the SD card, checking size and SHA-256 against the
+  signed manifest; the old file moves to `/bkp`. Install it from Launcher.
+- LabLink never writes its own flash: under Launcher the next update slot is
+  Launcher itself.
+- `tools/sign_update.sh` makes the signing key (`--init`, passphrase-protected,
+  kept off GitHub and CI) and signs a release. Forks: run `--init` and use
+  your own key; an empty `update_key.h` switches updates off.
+
+### Machines and updates
+- The **Wake** tile opens **Machines**: every machine the wake helper may wake
+  and every Proxmox guest it may reboot (Y to confirm; ENTER alone never
+  reboots). **W** still wakes the default machine in one press.
+- **Updates** shows, per host and guest, pending and security updates,
+  whether a reboot is needed and the days since the last update.
+- Both need a wake helper that understands `list`, `status`, `wake <name>`
+  and `reboot <name>` besides `wake-homelab`. The device sends only names;
+  addresses, guest IDs and tokens stay on the helper host. Lists live in RAM
+  only.
+
 ## LabLink 2026.12.10.1
 
 ### Passkey gate (optional)
