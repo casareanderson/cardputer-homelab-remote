@@ -18,15 +18,15 @@ ask_pass() {
     [ -t 0 ] || { echo "Run this in a Terminal window: it needs to ask for a passphrase" >&2; exit 1; }
     read -rsp "$1" PASS || { echo "No passphrase entered" >&2; exit 1; }
     echo >&2
-    [ ${#PASS} -ge 12 ] || { echo "Use at least 12 characters" >&2; exit 1; }
     export PASS
 }
+new_pass() { ask_pass "$1"; [ ${#PASS} -ge 12 ] || { echo "Use at least 12 characters" >&2; exit 1; }; }
 
 pubkey() { openssl pkey -in "$KEY" -passin env:PASS -pubout; }
 
 if [ "${1:-}" = "--init" ]; then
     [ -e "$KEY" ] && { echo "$KEY already exists; not replacing it" >&2; exit 1; }
-    ask_pass "New signing-key passphrase (save it in your password manager first): "
+    new_pass "New signing-key passphrase (save it in your password manager first): "
     ask_pass_again=$PASS; ask_pass "Repeat passphrase: "
     [ "$PASS" = "$ask_pass_again" ] || { echo "Passphrases differ" >&2; exit 1; }
     umask 077
@@ -62,6 +62,7 @@ if b"\0" + sys.argv[2].encode() + b"\0" not in data:
 PY
 
 ask_pass "Signing-key passphrase: "
+pubkey >/dev/null 2>&1 || { echo "Wrong passphrase for $KEY" >&2; exit 1; }
 # The device trusts only the key compiled into it: refuse a mismatch.
 python3 - "$HEADER" <(pubkey) <<'PY'
 import re, sys
