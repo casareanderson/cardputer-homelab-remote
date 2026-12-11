@@ -65,7 +65,7 @@ static String terminalRoute = "auto", jumpUser = "cardputer-jump";
 // helper that sends the wake packet and relays the jump. Set in the config.
 static String serverName = "Server", helperName = "Helper";
 static constexpr const char *APP_NAME = "LabLink";
-static constexpr const char *APP_VERSION = "2026.12.11.2";
+static constexpr const char *APP_VERSION = "2026.12.11.3";
 static unsigned int terminalPort = 22;
 static uint8_t terminalFontSize = 1;
 static std::atomic<unsigned int> terminalDimensions{40u << 16 | 13u};
@@ -305,8 +305,9 @@ static bool parseStatus(const String &text, std::vector<BoxStatus> &out) {
         if (!header) { if (line != "STATUS 1") return false; header = true; continue; }
         if (line == "END") { end = true; continue; }
         if (!line.startsWith("U ") || out.size() >= 24) return false;
-        String f[7]; int pos = 2;
-        for (int i = 0; i < 7; ++i) {
+        // Six fields, then the label (which may contain spaces).
+        String f[6]; int pos = 2;
+        for (int i = 0; i < 6; ++i) {
             int sp = line.indexOf(' ', pos);
             if (sp < 0) { out.clear(); return false; }
             f[i] = line.substring(pos, sp); pos = sp + 1;

@@ -82,9 +82,12 @@ static const char *roots() {
 }
 
 // GET over HTTPS (redirects followed, https only). `sink` gets each chunk.
+// With `offset` > 0 it asks for the rest of the file from that byte (HTTP
+// Range) and accepts only a 206 that really starts there. `got` counts the
+// bytes handed to `sink`, so a caller can resume after a dropped connection.
 static String get(const String &url, size_t maxBytes, size_t &total,
                   const std::function<bool(const uint8_t *, size_t)> &sink,
-                  std::atomic<uint32_t> *progress = nullptr) {
+                  std::atomic<uint32_t> *progress = nullptr, size_t offset = 0, size_t *gotOut = nullptr) {
     WiFiClientSecure client;
     client.setCACert(roots());
     client.setTimeout(20);
@@ -94,35 +97,49 @@ static String get(const String &url, size_t maxBytes, size_t &total,
     http.setTimeout(20000);
     http.setUserAgent("LabLink-updater");
     if (!http.begin(client, url)) return "Bad update URL";
+    const char *keep[] = {"Content-Range"};
+    http.collectHeaders(keep, 1);
+    if (offset) http.addHeader("Range", "bytes=" + String(offset) + "-");
     int code = http.GET();
-    if (code != 200) {
+    if (code != (offset ? 206 : 200)) {
         String e = code == 404 ? String("No signed update on GitHub") :
-                   code < 0 ? "Download failed: " + HTTPClient::errorToString(code) : "GitHub said " + String(code);
+                   code < 0 ? "Download failed: " + HTTPClient::errorToString(code) :
+                   offset && code == 200 ? String("GitHub would not resume the download") : "GitHub said " + String(code);
         http.end(); return e;
     }
+    if (offset && !http.header("Content-Range").startsWith("bytes " + String(offset) + "-")) {
+        http.end(); return "GitHub resumed at the wrong place";
+    }
     int len = http.getSize();
-    if (len <= 0 || size_t(len) > maxBytes) { http.end(); return "Unexpected download size"; }
-    total = len;
+    if (len <= 0 || offset + size_t(len) > maxBytes) { http.end(); return "Unexpected download size"; }
+    total = offset + len;
     WiFiClient *stream = http.getStreamPtr();
     static uint8_t buffer[2048];
     size_t got = 0;
     uint32_t last = millis();
+    bool closed = false;
     while (got < size_t(len)) {
         size_t avail = stream->available();
         if (!avail) {
-            if (!http.connected() || millis() - last > 20000) break;
+            if (!http.connected()) { closed = true; break; }
+            if (millis() - last > 10000) break;
             delay(5); continue;
         }
         size_t want = std::min(std::min(avail, sizeof(buffer)), size_t(len) - got);
-        int n = stream->readBytes(buffer, want);
-        if (n <= 0) continue;
+        int n = stream->read(buffer, want);   // one TLS read, not readBytes()'s byte-at-a-time loop
+        if (n <= 0) { delay(2); continue; }
         last = millis();
-        if (!sink(buffer, n)) { http.end(); return "Could not write to SD"; }
+        if (!sink(buffer, n)) { http.end(); if (gotOut) *gotOut = got; return "Could not write to SD"; }
         got += n;
-        if (progress) progress->store(got);
+        if (progress) progress->store(offset + got);
     }
     http.end();
-    return got == size_t(len) ? String() : String("Download cut short");
+    if (gotOut) *gotOut = got;
+    if (got == size_t(len)) return String();
+    Serial.printf("update: %s after %u of %u bytes\n", closed ? "connection closed" : "stalled 10 s",
+                  unsigned(offset + got), unsigned(total));
+    return String("Download cut short at ") + String(unsigned((offset + got) / 1024)) + " KB (" +
+           (closed ? "connection closed" : "stalled") + ")";
 }
 
 struct Manifest { String version, tag; uint32_t size = 0; uint8_t sha[32] = {}; };
@@ -169,15 +186,23 @@ private:
 
     static String base() { return String("https://github.com/") + LABLINK_UPDATE_REPO + "/releases/"; }
 
+    // Wi-Fi modem sleep (the Arduino default) drops incoming frames on long
+    // transfers: GitHub then resends the same packet with growing gaps and the
+    // download stalls. Keep the radio awake while an update job runs.
+    struct Awake {
+        Awake() { WiFi.setSleep(false); }
+        ~Awake() { WiFi.setSleep(true); }
+    };
+
     static void checkTask(void *arg) {
         auto *u = static_cast<Updater *>(arg);
-        u->check();
+        { Awake awake; u->check(); }
         u->finished = true;
         vTaskDelete(nullptr);
     }
     static void downloadTask(void *arg) {
         auto *u = static_cast<Updater *>(arg);
-        u->download();
+        { Awake awake; u->download(); }
         u->finished = true;
         vTaskDelete(nullptr);
     }
@@ -222,13 +247,29 @@ private:
         mbedtls_sha256_init(&ctx);
         mbedtls_sha256_starts_ret(&ctx, 0);
         bool first = true, magic = false;
-        size_t n = 0;
-        String err = get(base() + "download/" + manifest.tag + "/LabLink.bin", MAX_IMAGE, n,
-            [&](const uint8_t *d, size_t len) {
-                if (first) { magic = d[0] == 0xE9; first = false; }
-                mbedtls_sha256_update_ret(&ctx, d, len);
-                return f.write(d, len) == len;
-            }, &done);
+        size_t written = 0, n = 0;
+        String err;
+        // A long download over Wi-Fi can drop part way: resume from what is on
+        // the SD card (the hash keeps running) for as long as each attempt
+        // gets somewhere; give up after 3 attempts in a row that get nothing.
+        int idle = 0;
+        for (int attempt = 0; attempt < 40 && idle < 3; ++attempt) {
+            size_t got = 0;
+            err = get(base() + "download/" + manifest.tag + "/LabLink.bin", MAX_IMAGE, n,
+                [&](const uint8_t *d, size_t len) {
+                    if (first) { magic = d[0] == 0xE9; first = false; }
+                    mbedtls_sha256_update_ret(&ctx, d, len);
+                    return f.write(d, len) == len;
+                }, &done, written, &got);
+            written += got;
+            idle = got ? 0 : idle + 1;
+            if (err.isEmpty() || !(err.startsWith("Download cut short") || err.startsWith("Download failed"))) break;
+            if (written >= manifest.size) break;
+            Serial.printf("update: attempt %d: %s; resuming at %u\n", attempt + 1, err.c_str(), unsigned(written));
+            setMessage("Resuming at " + String(unsigned(written / 1024)) + " KB...");
+            delay(idle ? 2000 * idle : 300);
+        }
+        n = written;
         f.close();
         uint8_t hash[32];
         mbedtls_sha256_finish_ret(&ctx, hash);
