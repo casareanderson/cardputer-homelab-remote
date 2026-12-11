@@ -152,9 +152,11 @@ When a certificate login has worked once, two settings appear under
   approves, and stored keys are never used.
 - **Remove old keys**: deletes the permanent SSH keys from the vault.
 
-The gate itself is a separate service you run on your home network; it is not
-part of this repository. [docs/PASSKEY-GATE.md](docs/PASSKEY-GATE.md) describes
-what it must provide, how to set up the Cardputer and what your servers need.
+The gate itself is a separate service you run on your home network:
+[LabLink Gate](https://github.com/casareanderson/lablink-gate-public) (Python,
+MIT, runs in Docker behind Caddy). It is not part of this repository.
+[docs/PASSKEY-GATE.md](docs/PASSKEY-GATE.md) describes what it must provide,
+how to set up the Cardputer and what your servers need.
 
 ## Agent Chat
 
