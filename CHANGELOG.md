@@ -21,10 +21,23 @@
 - When the signal is the likely cause, messages say so ("weak Wi-Fi
   -85 dBm, move closer" or "Wi-Fi dropped").
 
+### Downloads that are saved whole
+- On 2026.12.11.2 to .4, a download could be saved a few bytes short (up to
+  127) while reporting success. Shutting down the HTTPS client closed a file
+  descriptor it did not own: the update file, still open. Its last buffered
+  bytes were then lost on close without an error. The hash was checked on
+  the bytes as they arrived, so the short file passed and Launcher installed
+  an app that would not start.
+- The update file is now written in 4 KB blocks and opened only while a
+  block is written, never across the network code; the last block is
+  written after the HTTPS client is gone. Every write, fsync and close is
+  checked.
+- The size on the card, not the byte count, decides what to ask for next.
+
 ### Installing
-- **On 2026.12.11.4:** Settings → Update (from GitHub, or from the home copy).
-- **On 2026.12.11.3 or earlier:** if Settings → Update fails, install
-  `LabLink.bin` from the SD card with Launcher once.
+- **On 2026.12.11.4 or earlier:** install `LabLink.bin` from the SD card with
+  Launcher once. Don't use Settings → Update on these versions: it can save a
+  short file. From 2026.12.11.5 on, Settings → Update is safe.
 
 ## LabLink 2026.12.11.4
 
