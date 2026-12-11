@@ -65,7 +65,7 @@ static String terminalRoute = "auto", jumpUser = "cardputer-jump";
 // helper that sends the wake packet and relays the jump. Set in the config.
 static String serverName = "Server", helperName = "Helper";
 static constexpr const char *APP_NAME = "LabLink";
-static constexpr const char *APP_VERSION = "2026.12.11.3";
+static constexpr const char *APP_VERSION = "2026.12.11.4";
 static unsigned int terminalPort = 22;
 static uint8_t terminalFontSize = 1;
 static std::atomic<unsigned int> terminalDimensions{40u << 16 | 13u};
@@ -2024,7 +2024,7 @@ static void updateAction() {
         if (!sdAvailable) { SPI.begin(40, 39, 14, 12); sdAvailable = SD.begin(12, SPI, 25000000); }
         if (!sdAvailable) { status = "Insert the SD card"; return; }
         updates.startDownload();
-    } else updates.startCheck(APP_VERSION);
+    } else updates.startCheck(APP_VERSION, &gateConfig);
     status = updates.message;
 }
 

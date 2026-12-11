@@ -12,6 +12,13 @@
 // hashing as it goes, and keep it only if size and SHA-256 match the signed
 // manifest. The old /LabLink.bin moves to /bkp. Launcher installs it.
 //
+// Home copy: when the passkey gate is set up, the same files are first read
+// from https://<gate>/updates/ (a mirror next to the gate, see
+// tools/update-mirror). It is only a faster source, not a trusted one: the
+// same signature, version and hash checks apply. If the home copy is
+// unreachable, stale or fails, the device uses GitHub; a download that fails
+// part way from the home copy carries on from GitHub at the same byte.
+//
 // LabLink never writes its own flash: under Launcher the next OTA slot is
 // Launcher itself. TLS checks the server chain; the signature is what decides.
 
@@ -142,7 +149,72 @@ static String get(const String &url, size_t maxBytes, size_t &total,
            (closed ? "connection closed" : "stalled") + ")";
 }
 
-struct Manifest { String version, tag; uint32_t size = 0; uint8_t sha[32] = {}; };
+// The same GET from the home copy next to the gate: plain HTTP/1.1 over TLS to
+// the gate's host (or fixed address), checked against the gate's roots. Short
+// timeouts, so an unreachable home copy hands over to GitHub quickly.
+static String homeGet(const gate::Config &c, const String &path, size_t maxBytes, size_t &total,
+                      const std::function<bool(const uint8_t *, size_t)> &sink,
+                      std::atomic<uint32_t> *progress = nullptr, size_t offset = 0, size_t *gotOut = nullptr) {
+    if (gotOut) *gotOut = 0;
+    WiFiClientSecure tls;
+    tls.setHandshakeTimeout(8);
+    tls.setTimeout(8);
+    IPAddress ip;
+    int ok = ip.fromString(c.address) ? tls.connect(ip, c.port, c.host.c_str(), gate::ROOTS, nullptr, nullptr)
+                                      : (tls.setCACert(gate::ROOTS), tls.connect(c.host.c_str(), c.port));
+    if (!ok) return "unreachable";
+    String req = "GET " + path + " HTTP/1.1\r\nHost: " + c.host + (c.port == 443 ? String("") : ":" + String(c.port)) +
+                 "\r\nUser-Agent: LabLink-updater\r\nConnection: close\r\n";
+    if (offset) req += "Range: bytes=" + String(offset) + "-\r\n";
+    req += "\r\n";
+    tls.print(req);
+    // Headers: byte by byte up to the blank line, so no body byte is lost.
+    String head; uint32_t deadline = millis() + 8000;
+    while (!head.endsWith("\r\n\r\n")) {
+        if (head.length() > 4096 || static_cast<int32_t>(deadline - millis()) <= 0) { tls.stop(); return "no reply"; }
+        if (tls.available()) { head += static_cast<char>(tls.read()); continue; }
+        if (!tls.connected()) { tls.stop(); return "no reply"; }
+        delay(2);
+    }
+    int sp = head.indexOf(' ');
+    int code = head.startsWith("HTTP/1.") && sp > 0 ? head.substring(sp + 1, sp + 4).toInt() : 0;
+    head.toLowerCase();
+    auto field = [&](const char *name) -> String {
+        int i = head.indexOf(String("\r\n") + name + ":");
+        if (i < 0) return "";
+        int start = i + 3 + strlen(name), end = head.indexOf("\r\n", start);
+        String v = head.substring(start, end); v.trim(); return v;
+    };
+    if (code != (offset ? 206 : 200)) { tls.stop(); return code == 404 ? "not there" : "said " + String(code); }
+    if (offset && !field("content-range").startsWith("bytes " + String(offset) + "-")) { tls.stop(); return "bad resume"; }
+    if (field("transfer-encoding").length()) { tls.stop(); return "reply unreadable"; }
+    String lenText = field("content-length");
+    long len = lenText.toInt();
+    if (lenText.isEmpty() || len <= 0 || offset + size_t(len) > maxBytes) { tls.stop(); return "unexpected size"; }
+    total = offset + len;
+    static uint8_t buffer[2048];
+    size_t got = 0;
+    uint32_t last = millis();
+    while (got < size_t(len)) {
+        int avail = tls.available();
+        if (avail <= 0) {
+            if (!tls.connected() || millis() - last > 8000) break;
+            delay(2); continue;
+        }
+        size_t want = std::min(std::min(size_t(avail), sizeof(buffer)), size_t(len) - got);
+        int n = tls.read(buffer, want);
+        if (n <= 0) { delay(2); continue; }
+        last = millis();
+        if (!sink(buffer, n)) { tls.stop(); if (gotOut) *gotOut = got; return "Could not write to SD"; }
+        got += n;
+        if (progress) progress->store(offset + got);
+    }
+    tls.stop();
+    if (gotOut) *gotOut = got;
+    return got == size_t(len) ? String() : "cut short at " + String(unsigned((offset + got) / 1024)) + " KB";
+}
+
+struct Manifest { String version, tag; uint32_t size = 0; uint8_t sha[32] = {}; bool home = false; };
 
 static bool hexBytes(const String &hex, uint8_t *out, size_t n) {
     if (hex.length() != n * 2) return false;
@@ -165,21 +237,25 @@ public:
 
     bool busy() const { State s = state.load(); return s == State::Checking || s == State::Downloading; }
 
-    bool startCheck(const char *running) {
+    // `home`: the passkey gate config, whose host also serves the home copy.
+    bool startCheck(const char *running, const gate::Config *home = nullptr) {
         if (busy()) return false;
         current = running;
-        state = State::Checking; finished = false; setMessage("Checking GitHub...");
+        homeConfig = home ? *home : gate::Config();
+        state = State::Checking; finished = false;
+        setMessage(homeConfig.configured ? "Checking home copy..." : "Checking GitHub...");
         return xTaskCreate(checkTask, "update-check", 20480, this, 1, nullptr) == pdPASS || fail("Not enough memory");
     }
     bool startDownload() {
         if (busy() || state.load() != State::Available) return false;
         state = State::Downloading; finished = false; done = 0; total = manifest.size;
-        setMessage("Downloading...");
+        setMessage(manifest.home ? "Downloading from home copy..." : "Downloading from GitHub...");
         return xTaskCreate(downloadTask, "update-get", 20480, this, 1, nullptr) == pdPASS || fail("Not enough memory");
     }
 
 private:
     String current;
+    gate::Config homeConfig;
 
     void setMessage(const String &m) { snprintf(message, sizeof(message), "%s", m.c_str()); }
     bool fail(const String &m) { setMessage(m); state = State::Failed; finished = true; return false; }
@@ -207,33 +283,61 @@ private:
         vTaskDelete(nullptr);
     }
 
-    void check() {
-        if (!configured()) { fail("Updates not set up (no signing key)"); return; }
+    // Fetch and verify the signed manifest from one source.
+    String fetchManifest(bool home, Manifest &out) {
         String text; size_t n = 0;
-        String err = get(base() + "latest/download/lablink-update.json", MAX_MANIFEST, n,
-            [&](const uint8_t *d, size_t len) { text.concat(reinterpret_cast<const char *>(d), len); return true; });
-        if (!err.isEmpty()) { fail(err); return; }
+        auto toText = [&](const uint8_t *d, size_t len) { text.concat(reinterpret_cast<const char *>(d), len); return true; };
         uint8_t sig[MAX_SIG]; size_t sigLen = 0;
-        err = get(base() + "latest/download/lablink-update.json.sig", MAX_SIG, n,
-            [&](const uint8_t *d, size_t len) { memcpy(sig + sigLen, d, len); sigLen += len; return true; });
-        if (!err.isEmpty()) { fail(err); return; }
-        if (!verifySignature(text, sig, sigLen)) { fail("Signature check failed: not installed"); return; }
+        auto toSig = [&](const uint8_t *d, size_t len) {
+            if (sigLen + len > sizeof(sig)) return false;
+            memcpy(sig + sigLen, d, len); sigLen += len; return true;
+        };
+        String err = home ? homeGet(homeConfig, "/updates/lablink-update.json", MAX_MANIFEST, n, toText)
+                          : get(base() + "latest/download/lablink-update.json", MAX_MANIFEST, n, toText);
+        if (err.isEmpty())
+            err = home ? homeGet(homeConfig, "/updates/lablink-update.json.sig", MAX_SIG, n, toSig)
+                       : get(base() + "latest/download/lablink-update.json.sig", MAX_SIG, n, toSig);
+        if (!err.isEmpty()) return err;
+        if (!verifySignature(text, sig, sigLen)) return "Signature check failed: not installed";
 
         JsonDocument doc;
-        if (deserializeJson(doc, text)) { fail("Signed manifest unreadable"); return; }
+        if (deserializeJson(doc, text)) return "Signed manifest unreadable";
         Manifest m;
         m.version = doc["version"] | ""; m.tag = doc["tag"] | "";
-        m.size = doc["size"] | 0;
+        m.size = doc["size"] | 0; m.home = home;
         String app = doc["app"] | "", file = doc["file"] | "", sha = doc["sha256"] | "";
         if (app != "LabLink" || file != "LabLink.bin" || !validVersion(m.version) || m.tag != "v" + m.version ||
-            m.size < MIN_IMAGE || m.size > MAX_IMAGE || !hexBytes(sha, m.sha, 32)) {
-            fail("Signed manifest invalid"); return;
+            m.size < MIN_IMAGE || m.size > MAX_IMAGE || !hexBytes(sha, m.sha, 32))
+            return "Signed manifest invalid";
+        out = m;
+        return String();
+    }
+
+    // Home copy first. GitHub is asked too when the home copy is unreachable
+    // or has nothing newer (it may lag a release by up to its sync interval).
+    void check() {
+        if (!configured()) { fail("Updates not set up (no signing key)"); return; }
+        Manifest best; bool have = false;
+        if (homeConfig.configured) {
+            String err = fetchManifest(true, best);
+            have = err.isEmpty();
+            if (!have) { Serial.printf("update: home copy: %s\n", err.c_str()); setMessage("Checking GitHub..."); }
         }
-        manifest = m;
-        if (compareVersions(m.version, current) <= 0) {
-            setMessage("Up to date (" + current + ")"); state = State::UpToDate; return;
+        if (!have || compareVersions(best.version, current) <= 0) {
+            Manifest g;
+            String err = fetchManifest(false, g);
+            if (err.isEmpty()) {
+                if (!have || compareVersions(g.version, best.version) > 0) best = g;
+                have = true;
+            } else if (!have) { fail(err); return; }
+            else Serial.printf("update: GitHub: %s\n", err.c_str());
         }
-        setMessage("v" + m.version + " ready to download"); state = State::Available;
+        manifest = best;
+        const char *from = best.home ? "home copy" : "GitHub";
+        if (compareVersions(best.version, current) <= 0) {
+            setMessage("Up to date (" + current + ", " + from + ")"); state = State::UpToDate; return;
+        }
+        setMessage("v" + best.version + " ready to download (" + from + ")"); state = State::Available;
     }
 
     void download() {
@@ -252,15 +356,27 @@ private:
         // A long download over Wi-Fi can drop part way: resume from what is on
         // the SD card (the hash keeps running) for as long as each attempt
         // gets somewhere; give up after 3 attempts in a row that get nothing.
+        //
+        // From the home copy, any failure switches to GitHub at once, carrying
+        // on from the bytes already on the card (same file, one running hash).
+        auto sink = [&](const uint8_t *d, size_t len) {
+            if (first) { magic = d[0] == 0xE9; first = false; }
+            mbedtls_sha256_update_ret(&ctx, d, len);
+            return f.write(d, len) == len;
+        };
+        bool home = manifest.home;
         int idle = 0;
         for (int attempt = 0; attempt < 40 && idle < 3; ++attempt) {
             size_t got = 0;
-            err = get(base() + "download/" + manifest.tag + "/LabLink.bin", MAX_IMAGE, n,
-                [&](const uint8_t *d, size_t len) {
-                    if (first) { magic = d[0] == 0xE9; first = false; }
-                    mbedtls_sha256_update_ret(&ctx, d, len);
-                    return f.write(d, len) == len;
-                }, &done, written, &got);
+            if (home) {
+                err = homeGet(homeConfig, "/updates/" + manifest.tag + "/LabLink.bin", MAX_IMAGE, n, sink, &done, written, &got);
+                written += got;
+                if (err.isEmpty() || err == "Could not write to SD") break;
+                Serial.printf("update: home copy: %s; GitHub from %u\n", err.c_str(), unsigned(written));
+                setMessage("Home copy " + err + ": GitHub from " + String(unsigned(written / 1024)) + " KB...");
+                home = false; continue;
+            }
+            err = get(base() + "download/" + manifest.tag + "/LabLink.bin", MAX_IMAGE, n, sink, &done, written, &got);
             written += got;
             idle = got ? 0 : idle + 1;
             if (err.isEmpty() || !(err.startsWith("Download cut short") || err.startsWith("Download failed"))) break;
@@ -285,7 +401,8 @@ private:
             if (!SD.rename("/LabLink.bin", old)) { SD.remove(part); fail("Could not back up old LabLink.bin"); return; }
         }
         if (!SD.rename(part, "/LabLink.bin")) { fail("Could not save LabLink.bin"); return; }
-        setMessage("v" + manifest.version + " saved: install in Launcher");
+        setMessage("v" + manifest.version + " saved (" + (manifest.home && home ? "home copy" : "GitHub") +
+                   "): install in Launcher");
         state = State::Saved;
     }
 };
