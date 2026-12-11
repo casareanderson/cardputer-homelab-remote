@@ -101,9 +101,12 @@ The full boundary and its limits are in [SECURITY.md](SECURITY.md).
    old LabLink entry in Launcher. Your settings and vault are kept: they live
    outside the app.
 
-**Updating from 2026.12.11.2 or .3.** Settings → Update on these versions can
-fail with "Download failed: read Timeout". Install the new `LabLink.bin` from the
-SD card once, as above. A fix for the on-device download is being worked on.
+**Updating from 2026.12.11.2, .3 or .4: use the SD card, not Settings → Update.**
+On these versions the on-device download can fail ("Download failed: read
+Timeout" on a weak signal) or, worse, save a `LabLink.bin` that is a few bytes
+short, which Launcher then installs as an app that won't start (your vault is
+not affected). Install the new `LabLink.bin` from the SD card once, as above.
+The fixed downloader comes in 2026.12.11.5.
 
 **Getting back to Launcher.** Use **Settings → Display → Open Launcher**, then
 press **Enter** during Launcher's countdown. Without it: unplug USB, switch off
@@ -225,7 +228,7 @@ set `AGENT_CHAT_ONLY` (for example `"ollama"`). Setup:
 | "Away VPN not ready yet" | Wait for the clock sync and tunnel; `L` restarts to retry |
 | "Agent Chat needs a key or passkey" | Approve a pass on your phone first (or keep a terminal key in the vault) |
 | Agent Chat login refused | Check the server lets the account in: its principal or key, and `AllowUsers` if your sshd uses it. See [docs/AGENT-CHAT.md](docs/AGENT-CHAT.md) |
-| Settings → Update: "Download failed: read Timeout" | Known problem on 2026.12.11.2 and .3. Install `LabLink.bin` from the SD card once (see [Installing](#installing)) |
+| Settings → Update fails, or the updated app won't start | Known problem on 2026.12.11.2 to .4. Install `LabLink.bin` from the SD card with Launcher (see [Installing](#installing)) |
 | Launcher lists the app under another name | Launcher names apps after the file: install `LabLink.bin` and delete the old entry |
 
 ## Build from source
