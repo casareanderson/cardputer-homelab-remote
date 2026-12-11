@@ -19,6 +19,12 @@
 // unreachable, stale or fails, the device uses GitHub; a download that fails
 // part way from the home copy carries on from GitHub at the same byte.
 //
+// Weak Wi-Fi: a dropped connection is retried (after Wi-Fi reconnects) rather
+// than ending the job. A download that stops keeps its part file on the SD
+// card, and the next try carries on from it; the finished file is hashed as
+// read back from the card, so a resumed or rewritten part is still checked
+// in full.
+//
 // LabLink never writes its own flash: under Launcher the next OTA slot is
 // Launcher itself. TLS checks the server chain; the signature is what decides.
 
@@ -88,6 +94,29 @@ static const char *roots() {
     return all.c_str();
 }
 
+// Errors from a connection that dropped or went quiet: worth another try.
+static bool transient(const String &err) {
+    return err.startsWith("Download failed") || err.startsWith("Download cut short") || err == "Wi-Fi offline";
+}
+
+// Wait for Wi-Fi to come back (Arduino reconnects on its own).
+static bool waitWifi(uint32_t ms) {
+    for (uint32_t start = millis(); WiFi.status() != WL_CONNECTED; delay(250))
+        if (millis() - start > ms) return false;
+    return true;
+}
+
+// When the signal is the likely cause, say so (empty otherwise).
+static String signalNote() {
+    if (WiFi.status() != WL_CONNECTED) return "Wi-Fi dropped";
+    int rssi = WiFi.RSSI();
+    return rssi < -78 ? "weak Wi-Fi " + String(rssi) + " dBm, move closer" : String();
+}
+static String wifiHint(const String &err) {
+    String note = signalNote();
+    return note.isEmpty() ? err : note + ": " + err;
+}
+
 // GET over HTTPS (redirects followed, https only). `sink` gets each chunk.
 // With `offset` > 0 it asks for the rest of the file from that byte (HTTP
 // Range) and accepts only a 206 that really starts there. `got` counts the
@@ -129,7 +158,7 @@ static String get(const String &url, size_t maxBytes, size_t &total,
         size_t avail = stream->available();
         if (!avail) {
             if (!http.connected()) { closed = true; break; }
-            if (millis() - last > 10000) break;
+            if (millis() - last > 20000) break;   // weak Wi-Fi can go quiet for 7 s and recover
             delay(5); continue;
         }
         size_t want = std::min(std::min(avail, sizeof(buffer)), size_t(len) - got);
@@ -143,7 +172,7 @@ static String get(const String &url, size_t maxBytes, size_t &total,
     http.end();
     if (gotOut) *gotOut = got;
     if (got == size_t(len)) return String();
-    Serial.printf("update: %s after %u of %u bytes\n", closed ? "connection closed" : "stalled 10 s",
+    Serial.printf("update: %s after %u of %u bytes\n", closed ? "connection closed" : "stalled 20 s",
                   unsigned(offset + got), unsigned(total));
     return String("Download cut short at ") + String(unsigned((offset + got) / 1024)) + " KB (" +
            (closed ? "connection closed" : "stalled") + ")";
@@ -292,11 +321,27 @@ private:
             if (sigLen + len > sizeof(sig)) return false;
             memcpy(sig + sigLen, d, len); sigLen += len; return true;
         };
-        String err = home ? homeGet(homeConfig, "/updates/lablink-update.json", MAX_MANIFEST, n, toText)
-                          : get(base() + "latest/download/lablink-update.json", MAX_MANIFEST, n, toText);
-        if (err.isEmpty())
-            err = home ? homeGet(homeConfig, "/updates/lablink-update.json.sig", MAX_SIG, n, toSig)
-                       : get(base() + "latest/download/lablink-update.json.sig", MAX_SIG, n, toSig);
+        String err;
+        if (home) {
+            err = homeGet(homeConfig, "/updates/lablink-update.json", MAX_MANIFEST, n, toText);
+            if (err.isEmpty()) err = homeGet(homeConfig, "/updates/lablink-update.json.sig", MAX_SIG, n, toSig);
+        } else {
+            // GitHub is the only source for most devices: ride out a weak
+            // signal (4 tries, waiting for Wi-Fi and backing off) before failing.
+            for (int attempt = 0; attempt < 4; ++attempt) {
+                if (attempt) {
+                    Serial.printf("update: check attempt %d: %s\n", attempt, err.c_str());
+                    setMessage("Retrying (" + wifiHint(err) + ")...");
+                    delay(2000u << attempt);
+                }
+                if (!waitWifi(30000)) { err = "Wi-Fi offline"; continue; }
+                text = ""; sigLen = 0;
+                err = get(base() + "latest/download/lablink-update.json", MAX_MANIFEST, n, toText);
+                if (err.isEmpty()) err = get(base() + "latest/download/lablink-update.json.sig", MAX_SIG, n, toSig);
+                if (!transient(err)) break;
+            }
+            if (transient(err)) err = wifiHint(err);
+        }
         if (!err.isEmpty()) return err;
         if (!verifySignature(text, sig, sigLen)) return "Signature check failed: not installed";
 
@@ -340,69 +385,121 @@ private:
         setMessage("v" + best.version + " ready to download (" + from + ")"); state = State::Available;
     }
 
+    static size_t partSize(const char *path) {
+        File f = SD.open(path);
+        size_t n = f ? f.size() : 0;
+        if (f) f.close();
+        return n;
+    }
+
     void download() {
         if (SD.cardType() == CARD_NONE) { fail("Insert the SD card"); return; }
-        if (SD.totalBytes() - SD.usedBytes() < uint64_t(manifest.size) + 1024 * 1024) { fail("SD card is full"); return; }
-        const char *part = "/LabLink.bin.part";
-        SD.remove(part);
-        File f = SD.open(part, FILE_WRITE);
-        if (!f) { fail("Could not write to SD"); return; }
+        const char *part = "/LabLink.bin.part", *partId = "/LabLink.bin.part.id";
+        char shaHex[65];
+        for (int i = 0; i < 32; ++i) snprintf(shaHex + 2 * i, 3, "%02x", manifest.sha[i]);
+        const String id = manifest.tag + " " + shaHex;
+
+        // A part file from an earlier try is kept only if it belongs to this
+        // same signed release (tag and hash in the .id file beside it).
+        size_t written = 0;
+        {
+            File f = SD.open(partId);
+            String was = f ? f.readString() : String();
+            if (f) f.close();
+            size_t have = partSize(part);
+            if (was == id && have <= manifest.size) written = have;
+        }
+        if (written) {
+            Serial.printf("update: continuing %s from %u\n", manifest.tag.c_str(), unsigned(written));
+        } else {
+            SD.remove(part); SD.remove(partId);
+            if (SD.totalBytes() - SD.usedBytes() < uint64_t(manifest.size) + 1024 * 1024) { fail("SD card is full"); return; }
+            File f = SD.open(partId, FILE_WRITE);
+            bool ok = f && f.print(id) == id.length();
+            if (f) f.close();
+            if (!ok) { fail("Could not write to SD"); return; }
+        }
+        done = written;
+
+        // Each try appends to what is really on the card, so a try that died
+        // half way through a write costs nothing. The home copy goes first;
+        // if it fails, GitHub carries on from the same byte. From GitHub,
+        // keep going while tries make progress; 5 tries in a row that get
+        // nothing (waiting for Wi-Fi between them) end this job, but the part
+        // file stays for the next one.
+        String err; size_t n = 0;
+        bool home = manifest.home, fromHome = false;
+        int idle = 0;
+        for (int attempt = 0; attempt < 40 && idle < 5; ++attempt) {
+            written = partSize(part);
+            if (written >= manifest.size) { err = String(); break; }
+            size_t got = 0;
+            File f = SD.open(part, FILE_APPEND);
+            if (!f) err = "Could not write to SD";
+            else {
+                auto sink = [&](const uint8_t *d, size_t len) { return f.write(d, len) == len; };
+                err = home ? homeGet(homeConfig, "/updates/" + manifest.tag + "/LabLink.bin", MAX_IMAGE, n, sink, &done, written, &got)
+                           : get(base() + "download/" + manifest.tag + "/LabLink.bin", MAX_IMAGE, n, sink, &done, written, &got);
+                f.close();
+            }
+            if (err.isEmpty()) { fromHome = home; break; }
+            if (home) {
+                Serial.printf("update: home copy: %s; GitHub from %u\n", err.c_str(), unsigned(written + got));
+                setMessage("Home copy " + err + ": GitHub from " + String(unsigned((written + got) / 1024)) + " KB...");
+                home = false; continue;
+            }
+            idle = got ? 0 : idle + 1;
+            const bool sdErr = err == "Could not write to SD";
+            if (!transient(err) && !sdErr) break;
+            Serial.printf("update: attempt %d: %s (RSSI %d); resuming at %u\n", attempt + 1, err.c_str(),
+                          WiFi.RSSI(), unsigned(written + got));
+            setMessage("Resuming at " + String(unsigned((written + got) / 1024)) + " KB (" +
+                       (sdErr ? String("SD write retry") : signalNote().isEmpty() ? String("connection lost") : signalNote()) + ")...");
+            delay(idle ? std::min(2000u << idle, 16000u) : 300);
+            if (!sdErr) waitWifi(30000);
+        }
+        written = partSize(part);
+
+        if (!err.isEmpty()) {
+            if (transient(err) || err == "Could not write to SD") {
+                // Keep the part file: selecting the update again continues it.
+                String why = signalNote();
+                if (why.isEmpty()) why = err == "Could not write to SD" ? "SD write failed" : "connection lost";
+                setMessage("Stopped at " + String(unsigned(written / 1024)) + " KB (" + why + "). Select to continue");
+                state = State::Available; finished = true; return;
+            }
+            SD.remove(part); SD.remove(partId); fail(err); return;
+        }
+
+        // Hash the file as it reads back from the card, not as it arrived.
+        setMessage("Checking the download...");
         mbedtls_sha256_context ctx;
         mbedtls_sha256_init(&ctx);
         mbedtls_sha256_starts_ret(&ctx, 0);
-        bool first = true, magic = false;
-        size_t written = 0, n = 0;
-        String err;
-        // A long download over Wi-Fi can drop part way: resume from what is on
-        // the SD card (the hash keeps running) for as long as each attempt
-        // gets somewhere; give up after 3 attempts in a row that get nothing.
-        //
-        // From the home copy, any failure switches to GitHub at once, carrying
-        // on from the bytes already on the card (same file, one running hash).
-        auto sink = [&](const uint8_t *d, size_t len) {
-            if (first) { magic = d[0] == 0xE9; first = false; }
-            mbedtls_sha256_update_ret(&ctx, d, len);
-            return f.write(d, len) == len;
-        };
-        bool home = manifest.home;
-        int idle = 0;
-        for (int attempt = 0; attempt < 40 && idle < 3; ++attempt) {
-            size_t got = 0;
-            if (home) {
-                err = homeGet(homeConfig, "/updates/" + manifest.tag + "/LabLink.bin", MAX_IMAGE, n, sink, &done, written, &got);
-                written += got;
-                if (err.isEmpty() || err == "Could not write to SD") break;
-                Serial.printf("update: home copy: %s; GitHub from %u\n", err.c_str(), unsigned(written));
-                setMessage("Home copy " + err + ": GitHub from " + String(unsigned(written / 1024)) + " KB...");
-                home = false; continue;
-            }
-            err = get(base() + "download/" + manifest.tag + "/LabLink.bin", MAX_IMAGE, n, sink, &done, written, &got);
-            written += got;
-            idle = got ? 0 : idle + 1;
-            if (err.isEmpty() || !(err.startsWith("Download cut short") || err.startsWith("Download failed"))) break;
-            if (written >= manifest.size) break;
-            Serial.printf("update: attempt %d: %s; resuming at %u\n", attempt + 1, err.c_str(), unsigned(written));
-            setMessage("Resuming at " + String(unsigned(written / 1024)) + " KB...");
-            delay(idle ? 2000 * idle : 300);
+        static uint8_t buffer[2048];
+        size_t total = 0; bool magic = false;
+        File r = SD.open(part);
+        for (int k; r && (k = r.read(buffer, sizeof(buffer))) > 0; total += k) {
+            if (!total) magic = buffer[0] == 0xE9;
+            mbedtls_sha256_update_ret(&ctx, buffer, k);
         }
-        n = written;
-        f.close();
+        if (r) r.close();
         uint8_t hash[32];
         mbedtls_sha256_finish_ret(&ctx, hash);
         mbedtls_sha256_free(&ctx);
-        if (err.isEmpty() && (n != manifest.size || !magic || memcmp(hash, manifest.sha, 32) != 0))
-            err = "Download did not match the signature";
-        if (!err.isEmpty()) { SD.remove(part); fail(err); return; }
+        if (total != manifest.size || !magic || memcmp(hash, manifest.sha, 32) != 0) {
+            SD.remove(part); SD.remove(partId); fail("Download did not match the signature"); return;
+        }
 
         if (SD.exists("/LabLink.bin")) {
             SD.mkdir("/bkp");
             String old = "/bkp/LabLink-" + current + ".bin";
             SD.remove(old);
-            if (!SD.rename("/LabLink.bin", old)) { SD.remove(part); fail("Could not back up old LabLink.bin"); return; }
+            if (!SD.rename("/LabLink.bin", old)) { fail("Could not back up old LabLink.bin"); return; }
         }
         if (!SD.rename(part, "/LabLink.bin")) { fail("Could not save LabLink.bin"); return; }
-        setMessage("v" + manifest.version + " saved (" + (manifest.home && home ? "home copy" : "GitHub") +
-                   "): install in Launcher");
+        SD.remove(partId);
+        setMessage("v" + manifest.version + " saved (" + (fromHome ? "home copy" : "GitHub") + "): install in Launcher");
         state = State::Saved;
     }
 };

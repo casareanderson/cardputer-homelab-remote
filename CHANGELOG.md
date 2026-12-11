@@ -1,5 +1,31 @@
 # Changelog
 
+## LabLink 2026.12.11.5
+
+### Updates on a weak signal
+- **Settings → Update** no longer gives up on the first dropped connection.
+  Tested on a Cardputer at −83 to −86 dBm: the signal dropped out for
+  seconds at a time, and the check failed with "read Timeout" or
+  "connection refused" although GitHub was fine.
+- The check from GitHub tries 4 times, waiting for Wi-Fi to reconnect and
+  backing off (2, 4, 8 s) between tries.
+- A download waits up to 20 s of silence (was 10 s) and keeps trying while
+  tries make progress; 5 empty tries in a row (was 3), each after Wi-Fi is
+  back, end the job.
+- A download that stops keeps its part file on the SD card, tied to the
+  signed release by tag and hash. Selecting the update again carries on
+  from there instead of starting from 0 KB.
+- The finished file is hashed as it reads back from the SD card, so a
+  resumed download, or one where an SD write failed part way, is still
+  checked in full before it is kept.
+- When the signal is the likely cause, messages say so ("weak Wi-Fi
+  -85 dBm, move closer" or "Wi-Fi dropped").
+
+### Installing
+- **On 2026.12.11.4:** Settings → Update (from GitHub, or from the home copy).
+- **On 2026.12.11.3 or earlier:** if Settings → Update fails, install
+  `LabLink.bin` from the SD card with Launcher once.
+
 ## LabLink 2026.12.11.4
 
 ### Updates from a home copy
