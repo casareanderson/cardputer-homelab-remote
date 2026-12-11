@@ -434,15 +434,27 @@ private:
             written = partSize(part);
             if (written >= manifest.size) { err = String(); break; }
             size_t got = 0;
-            File f = SD.open(part, FILE_APPEND);
+            // A fresh file is written, not appended: on this SD stack the
+            // last stdio buffer (up to 128 bytes) of an append-mode file was
+            // lost on close. Flush explicitly either way.
+            File f = SD.open(part, written ? FILE_APPEND : FILE_WRITE);
             if (!f) err = "Could not write to SD";
             else {
                 auto sink = [&](const uint8_t *d, size_t len) { return f.write(d, len) == len; };
                 err = home ? homeGet(homeConfig, "/updates/" + manifest.tag + "/LabLink.bin", MAX_IMAGE, n, sink, &done, written, &got)
                            : get(base() + "download/" + manifest.tag + "/LabLink.bin", MAX_IMAGE, n, sink, &done, written, &got);
+                f.flush();
                 f.close();
             }
-            if (err.isEmpty()) { fromHome = home; break; }
+            // Trust the card, not the byte count: if fewer bytes landed than
+            // arrived, the next try asks for the rest.
+            const size_t onCard = partSize(part);
+            if (onCard != written + got) {
+                Serial.printf("update: card has %u bytes, expected %u\n", unsigned(onCard), unsigned(written + got));
+                if (err.isEmpty()) err = "Could not write to SD";
+            }
+            got = onCard > written ? onCard - written : 0;
+            if (err.isEmpty()) { fromHome = home; written = onCard; break; }
             if (home) {
                 Serial.printf("update: home copy: %s; GitHub from %u\n", err.c_str(), unsigned(written + got));
                 setMessage("Home copy " + err + ": GitHub from " + String(unsigned((written + got) / 1024)) + " KB...");
