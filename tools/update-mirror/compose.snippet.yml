@@ -3,6 +3,7 @@ services:
   lablink-update-mirror:
     build: ./update-mirror          # this folder
     image: lablink-update-mirror:local
+    container_name: lablink-update-mirror   # README's `docker logs` uses this name
     restart: unless-stopped
     read_only: true
     tmpfs: [/tmp]
@@ -12,6 +13,9 @@ services:
       INTERVAL: "1800"              # seconds between GitHub checks
     volumes:
       - <APPDATA>/lablink-updates:/mirror          # owned by 10002:10002
+    networks: [mirror]              # own network: the mirror can't reach the gate
   caddy:
     volumes:
       - <APPDATA>/lablink-updates:/srv/lablink-updates:ro
+networks:
+  mirror: {}
