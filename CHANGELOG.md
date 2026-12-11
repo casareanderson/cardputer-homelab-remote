@@ -10,6 +10,12 @@
 - Reads the download in blocks rather than one byte at a time.
 - If it still fails, the message says how far it got and whether the
   connection closed or stalled.
+### Machines → Updates
+- **Refresh** no longer says "Status unreadable": the reply parser read one
+  field too many, so any one-word machine name (Infisical, Docker, Hermes...)
+  failed the whole list, and two-word names lost their first word.
+
+### Installing
 - **Installing this release:** devices on 2026.12.11.2 or earlier have the old
   downloader, so copy `LabLink.bin` to the SD card and install it from
   Launcher once. Updates after this one download on the device.
