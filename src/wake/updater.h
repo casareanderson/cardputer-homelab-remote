@@ -246,21 +246,19 @@ static String homeGet(const gate::Config &c, const String &path, size_t maxBytes
     return got == size_t(len) ? String() : "cut short at " + String(unsigned((offset + got) / 1024)) + " KB";
 }
 
-// Writes the download straight to the FAT driver (POSIX, not stdio) in 4 KB
-// blocks. Stdio kept the last few bytes of a file in its own buffer and lost
-// them on close without an error; here every write and the final fsync are
-// checked, and a failure keeps its errno for the log.
+// Writes the download to the SD card in 4 KB blocks, opening the file only
+// for each block (POSIX, not stdio). Tearing down the HTTPS client closed a
+// file descriptor it did not own: a file held open across a download lost
+// its last bytes (EBADF, errno 9), silently under stdio. Nothing is held open
+// while the network code runs, and every write, fsync and close is checked.
 struct PartWriter {
-    int fd = -1, error = 0;
+    const char *path = nullptr;
+    int error = 0;
     size_t used = 0;
+    bool truncate = false;
     uint8_t block[4096];
 
-    bool open(const char *path, bool append) {
-        used = 0; error = 0;
-        fd = ::open(path, O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC), 0666);
-        if (fd < 0) error = errno;
-        return fd >= 0;
-    }
+    void begin(const char *p, bool append) { path = p; used = 0; error = 0; truncate = !append; }
     bool put(const uint8_t *d, size_t n) {
         while (n) {
             size_t k = std::min(n, sizeof(block) - used);
@@ -270,21 +268,22 @@ struct PartWriter {
         return true;
     }
     bool drain() {
-        for (size_t off = 0; off < used;) {
+        if (!used && !truncate) return true;
+        int fd = ::open(path, O_WRONLY | O_CREAT | (truncate ? O_TRUNC : O_APPEND), 0666);
+        if (fd < 0) { error = errno; return false; }
+        truncate = false;
+        bool ok = true;
+        for (size_t off = 0; ok && off < used;) {
             ssize_t w = ::write(fd, block + off, used - off);
-            if (w <= 0) { error = w < 0 ? errno : ENOSPC; return false; }
-            off += size_t(w);
+            if (w <= 0) { error = w < 0 ? errno : ENOSPC; ok = false; }
+            else off += size_t(w);
         }
-        used = 0;
-        return true;
-    }
-    bool close() {
-        bool ok = drain();
-        if (::fsync(fd) != 0 && ok) { error = errno; ok = false; }
+        if (ok && ::fsync(fd) != 0) { error = errno; ok = false; }
         if (::close(fd) != 0 && ok) { error = errno; ok = false; }
-        fd = -1;
+        if (ok) used = 0;
         return ok;
     }
+    bool finish() { return drain(); }
 };
 
 struct Manifest { String version, tag; uint32_t size = 0; uint8_t sha[32] = {}; bool home = false; };
@@ -479,16 +478,16 @@ private:
             if (written >= manifest.size) { err = String(); break; }
             size_t got = 0;
             static PartWriter out;   // 4 KB block: keep it off the task stack
-            if (!out.open("/sd/LabLink.bin.part", written > 0)) {
-                Serial.printf("update: open part failed, errno %d\n", out.error);
-                err = "Could not write to SD";
-            } else {
+            out.begin("/sd/LabLink.bin.part", written > 0);
+            {
                 auto sink = [&](const uint8_t *d, size_t len) { return out.put(d, len); };
                 err = home ? homeGet(homeConfig, "/updates/" + manifest.tag + "/LabLink.bin", MAX_IMAGE, n, sink, &done, written, &got)
                            : get(base() + "download/" + manifest.tag + "/LabLink.bin", MAX_IMAGE, n, sink, &done, written, &got);
-                if (!out.close() && err.isEmpty()) err = "Could not write to SD";
-                if (out.error) Serial.printf("update: SD write error, errno %d\n", out.error);
             }
+            // The last partial block goes to the card only now, after the
+            // HTTPS client is gone.
+            if (!out.finish() && err.isEmpty()) err = "Could not write to SD";
+            if (out.error) Serial.printf("update: SD write error, errno %d\n", out.error);
             // Trust the card, not the byte count: if fewer bytes landed than
             // arrived, the next try asks for the rest.
             const size_t onCard = partSize(part);
