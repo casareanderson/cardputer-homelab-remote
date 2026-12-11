@@ -122,7 +122,7 @@ static String get(const String &url, size_t maxBytes, size_t &total,
         size_t avail = stream->available();
         if (!avail) {
             if (!http.connected()) { closed = true; break; }
-            if (millis() - last > 20000) break;
+            if (millis() - last > 10000) break;
             delay(5); continue;
         }
         size_t want = std::min(std::min(avail, sizeof(buffer)), size_t(len) - got);
@@ -136,7 +136,7 @@ static String get(const String &url, size_t maxBytes, size_t &total,
     http.end();
     if (gotOut) *gotOut = got;
     if (got == size_t(len)) return String();
-    Serial.printf("update: %s after %u of %u bytes\n", closed ? "connection closed" : "stalled 20 s",
+    Serial.printf("update: %s after %u of %u bytes\n", closed ? "connection closed" : "stalled 10 s",
                   unsigned(offset + got), unsigned(total));
     return String("Download cut short at ") + String(unsigned((offset + got) / 1024)) + " KB (" +
            (closed ? "connection closed" : "stalled") + ")";
@@ -186,15 +186,23 @@ private:
 
     static String base() { return String("https://github.com/") + LABLINK_UPDATE_REPO + "/releases/"; }
 
+    // Wi-Fi modem sleep (the Arduino default) drops incoming frames on long
+    // transfers: GitHub then resends the same packet with growing gaps and the
+    // download stalls. Keep the radio awake while an update job runs.
+    struct Awake {
+        Awake() { WiFi.setSleep(false); }
+        ~Awake() { WiFi.setSleep(true); }
+    };
+
     static void checkTask(void *arg) {
         auto *u = static_cast<Updater *>(arg);
-        u->check();
+        { Awake awake; u->check(); }
         u->finished = true;
         vTaskDelete(nullptr);
     }
     static void downloadTask(void *arg) {
         auto *u = static_cast<Updater *>(arg);
-        u->download();
+        { Awake awake; u->download(); }
         u->finished = true;
         vTaskDelete(nullptr);
     }
@@ -242,8 +250,10 @@ private:
         size_t written = 0, n = 0;
         String err;
         // A long download over Wi-Fi can drop part way: resume from what is on
-        // the SD card (the hash keeps running), up to 6 attempts in all.
-        for (int attempt = 0; attempt < 6; ++attempt) {
+        // the SD card (the hash keeps running) for as long as each attempt
+        // gets somewhere; give up after 3 attempts in a row that get nothing.
+        int idle = 0;
+        for (int attempt = 0; attempt < 40 && idle < 3; ++attempt) {
             size_t got = 0;
             err = get(base() + "download/" + manifest.tag + "/LabLink.bin", MAX_IMAGE, n,
                 [&](const uint8_t *d, size_t len) {
@@ -252,11 +262,12 @@ private:
                     return f.write(d, len) == len;
                 }, &done, written, &got);
             written += got;
+            idle = got ? 0 : idle + 1;
             if (err.isEmpty() || !(err.startsWith("Download cut short") || err.startsWith("Download failed"))) break;
             if (written >= manifest.size) break;
             Serial.printf("update: attempt %d: %s; resuming at %u\n", attempt + 1, err.c_str(), unsigned(written));
             setMessage("Resuming at " + String(unsigned(written / 1024)) + " KB...");
-            delay(1000 * (attempt + 1));
+            delay(idle ? 2000 * idle : 300);
         }
         n = written;
         f.close();

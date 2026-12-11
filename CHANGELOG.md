@@ -3,10 +3,15 @@
 ## LabLink 2026.12.11.3
 
 ### Updates that finish
-- **Settings → Update** now resumes a download that drops part way instead of
-  failing with "Download cut short": it asks GitHub for the rest of the file
-  (HTTP Range) up to 6 times, keeps one SHA-256 running over the whole file,
-  and still installs nothing unless size and hash match the signed manifest.
+- **Settings → Update** finishes the 1.6 MB download. Wi-Fi power saving
+  (the Arduino default) dropped incoming packets on long transfers: GitHub
+  kept resending the same packet with growing gaps until the download
+  stalled. The radio now stays awake while an update check or download runs,
+  then power saving comes back on.
+- A download that still drops resumes from where it stopped (HTTP Range), for
+  as long as each attempt gets somewhere (3 empty attempts in a row end it).
+  One SHA-256 runs over the whole file, so nothing installs unless size and
+  hash match the signed manifest.
 - Reads the download in blocks rather than one byte at a time.
 - If it still fails, the message says how far it got and whether the
   connection closed or stalled.
