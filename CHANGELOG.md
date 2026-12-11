@@ -1,5 +1,19 @@
 # Changelog
 
+## LabLink 2026.12.11.3
+
+### Updates that finish
+- **Settings → Update** now resumes a download that drops part way instead of
+  failing with "Download cut short": it asks GitHub for the rest of the file
+  (HTTP Range) up to 6 times, keeps one SHA-256 running over the whole file,
+  and still installs nothing unless size and hash match the signed manifest.
+- Reads the download in blocks rather than one byte at a time.
+- If it still fails, the message says how far it got and whether the
+  connection closed or stalled.
+- **Installing this release:** devices on 2026.12.11.2 or earlier have the old
+  downloader, so copy `LabLink.bin` to the SD card and install it from
+  Launcher once. Updates after this one download on the device.
+
 ## LabLink 2026.12.11.2
 
 ### Signed updates
