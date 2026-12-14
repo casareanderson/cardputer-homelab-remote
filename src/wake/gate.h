@@ -144,7 +144,7 @@ static int http(const Config &c, const char *method, const String &path, const S
                                       : (tls.setCACert(ROOTS), tls.connect(c.host.c_str(), c.port));
     if (!ok) {
         char buf[100] = ""; int e = tls.lastError(buf, sizeof(buf));
-        Serial.printf("gate: TLS to %s:%u failed: %d %s\n", c.host.c_str(), c.port, e, buf);
+        Log.printf("gate: TLS to %s:%u failed: %d %s\n", c.host.c_str(), c.port, e, buf);
         err = e ? "Gate TLS check failed" : "Gate unreachable"; return -1;
     }
     String req = String(method) + " " + path + " HTTP/1.1\r\nHost: " + c.host +
@@ -242,12 +242,12 @@ public:
         }
         for (char ch : requestId) if (!isalnum((unsigned char)ch) && ch != '-' && ch != '_') { message = "Gate reply invalid"; reset(false); return; }
         if (words != mine) {   // key swapped or not our gate: never continue
-            Serial.printf("gate: words mismatch (gate '%s', device '%s')\n", words.c_str(), mine.c_str());
+            Log.printf("gate: words mismatch (gate '%s', device '%s')\n", words.c_str(), mine.c_str());
             message = "Words differ: not trusted"; reset(false); return;
         }
         expiresAt = millis() + ttl * 1000UL; nextPoll = millis() + 2500;
         state = State::Pending; message = "Approve on your phone";
-        Serial.printf("gate: request %s pending, words '%s'\n", requestId.c_str(), words.c_str());
+        Log.printf("gate: request %s pending, words '%s'\n", requestId.c_str(), words.c_str());
     }
 
     // Poll when due. On approval, moves the key and certificates into `out`.
@@ -281,7 +281,7 @@ public:
         out.until = millis() + hours * 3600000UL - 300000UL;   // 5 min early
         wipe(keyPem);
         state = State::Approved; message = "Approved for " + String(hours) + " h";
-        Serial.printf("gate: approved for %d h\n", hours);
+        Log.printf("gate: approved for %d h\n", hours);
         reset(false);
     }
 

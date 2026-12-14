@@ -13,6 +13,7 @@
 #include <libssh/libssh.h>
 #include <mbedtls/base64.h>
 #include <freertos/queue.h>
+#include "device_log.h"
 #include "terminal_screen.h"
 #include "credential_vault.h"
 #include "wifi_picker.h"
@@ -91,7 +92,7 @@ static void toggleRotation() {
     M5Cardputer.Display.setRotation(rotation);
     Preferences p;
     if (p.begin("wake_ui", false)) { p.putUChar("rot", rotation); p.end(); }
-    Serial.printf("display: rotation %d saved (%dx%d)\n", int(rotation),
+    Log.printf("display: rotation %d saved (%dx%d)\n", int(rotation),
         int(M5Cardputer.Display.width()), int(M5Cardputer.Display.height()));
 }
 static unsigned int port = 22;
@@ -444,7 +445,7 @@ static void draw() {
         ui::bold();
         ui::text(L, 30, "ENTER  ask phone");
         ui::text(L, 52, "W      Wi-Fi");
-        ui::text(L, 74, "L      lock");
+        ui::text(L, 74, "L      lock    G  log");
         ui::body();
         ui::text(L, 100, WiFi.status() == WL_CONNECTED ? "Online: " + WiFi.SSID() : String("Offline: pick Wi-Fi with W"), ui::DIM);
         statusFooter("Approve on your phone to continue");
@@ -676,7 +677,7 @@ static void importKeysFromSd() {
         if (!key.startsWith("-----BEGIN") ||
             ssh_pki_import_privkey_base64(key.c_str(), nullptr, nullptr, nullptr, &parsed) != SSH_OK) {
             if (parsed) ssh_key_free(parsed);
-            Serial.printf("vault: %s unreadable; not imported\n", f.path);
+            Log.printf("vault: %s unreadable; not imported\n", f.path);
             status = String(f.path + 1) + " unreadable; not imported"; continue;
         }
         ssh_key_free(parsed);
@@ -687,7 +688,7 @@ static void importKeysFromSd() {
         }
         *f.target = key;
         bool removed = SD.remove(f.path);
-        Serial.printf("vault: %s imported, SD copy %s\n", f.path, removed ? "removed" : "NOT removed");
+        Log.printf("vault: %s imported, SD copy %s\n", f.path, removed ? "removed" : "NOT removed");
         status = removed ? String(f.label) + " SSH key imported" : String("Key imported; delete ") + (f.path + 1);
     }
     // Away VPN profile: /backup_wg.json holds the backup_wg object (address,
@@ -699,7 +700,7 @@ static void importKeysFromSd() {
         if (file) file.close();
         BackupRoute probe;
         if (!parsed || !probe.load(wg.as<JsonVariantConst>())) {
-            Serial.println("vault: /backup_wg.json invalid; not imported");
+            Log.println("vault: /backup_wg.json invalid; not imported");
             status = "backup_wg.json invalid; not imported";
         } else {
             JsonDocument old; old.set(configDoc["backup_wg"]);
@@ -709,7 +710,7 @@ static void importKeysFromSd() {
             } else {
                 backupRoute.load(configDoc["backup_wg"].as<JsonVariantConst>());
                 bool removed = SD.remove("/backup_wg.json");
-                Serial.printf("vault: /backup_wg.json imported, SD copy %s\n", removed ? "removed" : "NOT removed");
+                Log.printf("vault: /backup_wg.json imported, SD copy %s\n", removed ? "removed" : "NOT removed");
                 status = removed ? "Away VPN profile imported" : "VPN imported; delete backup_wg.json";
             }
         }
@@ -754,7 +755,7 @@ static int authPublicKey(ssh_session session, int profile, const String &storedP
             ssh_pki_copy_cert_to_privkey(cert, key) == SSH_OK)
             rc = ssh_userauth_publickey(session, nullptr, key);
         else rc = SSH_AUTH_ERROR;
-        Serial.printf("%s: passkey certificate login %s\n", label, rc == SSH_AUTH_SUCCESS ? "ok" : ssh_get_error(session));
+        Log.printf("%s: passkey certificate login %s\n", label, rc == SSH_AUTH_SUCCESS ? "ok" : ssh_get_error(session));
         if (cert) ssh_key_free(cert);
         if (key) ssh_key_free(key);
         if (rc == SSH_AUTH_SUCCESS) { gateCertLoginOk.store(true); return rc; }
@@ -764,7 +765,7 @@ static int authPublicKey(ssh_session session, int profile, const String &storedP
     rc = ssh_pki_import_privkey_base64(storedPem.c_str(), nullptr, nullptr, nullptr, &key) == SSH_OK
         ? ssh_userauth_publickey(session, nullptr, key) : SSH_AUTH_ERROR;
     if (key) ssh_key_free(key);
-    Serial.printf("%s: stored key login %s\n", label, rc == SSH_AUTH_SUCCESS ? "ok" : ssh_get_error(session));
+    Log.printf("%s: stored key login %s\n", label, rc == SSH_AUTH_SUCCESS ? "ok" : ssh_get_error(session));
     return rc;
 }
 
@@ -963,9 +964,9 @@ static bool pinned(ssh_session session, const String &expected) {
         encoded[encodedLength] = 0;
         match = expected == String("SHA256:") + reinterpret_cast<char *>(encoded);
         // The fingerprint is public; logging it shows what to pin after a mismatch.
-        if (!match) Serial.printf("ssh host key: server sent SHA256:%s, config pins %s\n",
+        if (!match) Log.printf("ssh host key: server sent SHA256:%s, config pins %s\n",
             reinterpret_cast<char *>(encoded), expected.c_str());
-    } else Serial.println("ssh host key: could not read the server key");
+    } else Log.println("ssh host key: could not read the server key");
     if (hash) ssh_clean_pubkey_hash(&hash);
     if (key) ssh_key_free(key);
     return match;
@@ -983,13 +984,13 @@ static void startNetwork() {
         // Serial diagnostics: why a join failed, and which network was joined.
         WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
             const uint8_t *b = info.wifi_sta_disconnected.bssid;
-            Serial.printf("wifi: disconnected from '%.*s' bssid %02x:%02x:%02x:%02x:%02x:%02x, reason %d\n",
+            Log.printf("wifi: disconnected from '%.*s' bssid %02x:%02x:%02x:%02x:%02x:%02x, reason %d\n",
                 int(info.wifi_sta_disconnected.ssid_len), reinterpret_cast<const char *>(info.wifi_sta_disconnected.ssid),
                 b[0], b[1], b[2], b[3], b[4], b[5], int(info.wifi_sta_disconnected.reason));
             picker.onDisconnect(b, info.wifi_sta_disconnected.reason);
         }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
         WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) {
-            Serial.printf("wifi: joined '%s' bssid %s channel %d, address %s\n", WiFi.SSID().c_str(),
+            Log.printf("wifi: joined '%s' bssid %s channel %d, address %s\n", WiFi.SSID().c_str(),
                 WiFi.BSSIDstr().c_str(), int(WiFi.channel()), WiFi.localIP().toString().c_str());
         }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
     }
@@ -1002,7 +1003,7 @@ static void startNetwork() {
     WiFi.mode(WIFI_OFF);
     delay(50);
     WiFi.mode(WIFI_STA);
-    Serial.printf("wifi: radio started, mode %d\n", int(WiFi.getMode()));
+    Log.printf("wifi: radio started, mode %d\n", int(WiFi.getMode()));
     WiFi.setAutoReconnect(true);
     configureNetworks();
     status = erased ? "S: travel setup; H: home setup" : "Old Wi-Fi erase failed; check device";
@@ -1063,10 +1064,10 @@ static bool beginFreshVault() {
 static void checkKeys() {
     for (int i = 0; i < 2; ++i) {
         const String &pem = i == 0 ? privateKey : terminalKey;
-        if (pem.isEmpty()) { Serial.printf("keys: %s key not set\n", i == 0 ? "wake" : "terminal"); continue; }
+        if (pem.isEmpty()) { Log.printf("keys: %s key not set\n", i == 0 ? "wake" : "terminal"); continue; }
         ssh_key key = nullptr;
         bool ok = ssh_pki_import_privkey_base64(pem.c_str(), nullptr, nullptr, nullptr, &key) == SSH_OK;
-        Serial.printf("keys: %s key (%s) %s\n", i == 0 ? "wake" : "terminal",
+        Log.printf("keys: %s key (%s) %s\n", i == 0 ? "wake" : "terminal",
             pem.substring(0, pem.indexOf('\n')).c_str(), ok ? "loads OK" : "FAILS TO LOAD");
         if (key) ssh_key_free(key);
     }
@@ -1151,7 +1152,7 @@ static void vaultKeys(const Keyboard_Class::KeysState &keys) {
         bool verified = saved && vault.unlockPin(pin, check) == CredentialVault::PinResult::Ok &&
             check["wake_private_key"].as<String>() == privateKey && measureJson(check) == expected;
         clearPassword(pin);
-        Serial.printf("vault: PIN set saved=%d verified=%d\n", int(saved), int(verified));
+        Log.printf("vault: PIN set saved=%d verified=%d\n", int(saved), int(verified));
         if (!verified) {
             // Keep SD originals; the recovery code opens whatever was committed.
             vaultMode = VaultMode::Off; ready = false; vault.lock(); configDoc.clear();
@@ -1170,7 +1171,7 @@ static void vaultKeys(const Keyboard_Class::KeysState &keys) {
         status = "Unlocking..."; draw();
         auto result = vault.unlockPin(vaultInput, configDoc);
         clearPassword(vaultInput);
-        Serial.printf("vault: PIN unlock result %d, failures %d\n", int(result), int(vault.failures()));
+        Log.printf("vault: PIN unlock result %d, failures %d\n", int(result), int(vault.failures()));
         if (result == CredentialVault::PinResult::LockedOut) {
             vaultMode = VaultMode::Recovery; status = "PIN erased; enter recovery code"; return;
         }
@@ -1194,7 +1195,7 @@ static void vaultKeys(const Keyboard_Class::KeysState &keys) {
             vaultMode == VaultMode::Legacy ? vault.unlockLegacy(vaultInput, configDoc) :
             vault.unlockImported(vaultInput, importVault, configDoc);
         clearPassword(vaultInput);
-        Serial.printf("vault: %s unlock %s\n", v1 ? "passphrase" : "recovery", ok ? "ok" : "failed");
+        Log.printf("vault: %s unlock %s\n", v1 ? "passphrase" : "recovery", ok ? "ok" : "failed");
         if (!ok) {
             ++unlockFailures;
             unlockAfter = millis() + (unlockFailures < 6 ? unlockFailures * 1000 : 30000);
@@ -1263,7 +1264,7 @@ static void jumpPumpTask(void *arg) {
         } else if (ssh_channel_is_eof(t->channel)) break;
         if (idle) vTaskDelay(pdMS_TO_TICKS(4));
     }
-    Serial.println("jump: tunnel closed");
+    Log.println("jump: tunnel closed");
     ::close(t->fd);
     ssh_channel_close(t->channel); ssh_channel_free(t->channel);
     ssh_disconnect(t->session); ssh_free(t->session);
@@ -1290,12 +1291,12 @@ static int openJumpTunnel(String &err) {
         if (ssh_connect(session) != SSH_OK) { err = helperName + " unreachable"; break; }
         if (!pinned(session, fingerprint)) { err = helperName + " host key mismatch"; break; }
         if (authPublicKey(session, 0, terminalKey, "jump") != SSH_AUTH_SUCCESS) {
-            Serial.printf("jump: %s@%s refused key: %s\n", jumpUser.c_str(), helperHost.c_str(), ssh_get_error(session));
+            Log.printf("jump: %s@%s refused key: %s\n", jumpUser.c_str(), helperHost.c_str(), ssh_get_error(session));
             err = helperName + " refused jump login"; break;
         }
         channel = ssh_channel_new(session);
         if (!channel || ssh_channel_open_forward(channel, terminalHost.c_str(), terminalPort, "127.0.0.1", 22) != SSH_OK) {
-            Serial.printf("jump: forward to %s:%u refused: %s\n", terminalHost.c_str(), terminalPort, ssh_get_error(session));
+            Log.printf("jump: forward to %s:%u refused: %s\n", terminalHost.c_str(), terminalPort, ssh_get_error(session));
             err = helperName + " refused forward to " + serverName; break;
         }
         sockaddr_in address = {};
@@ -1316,7 +1317,7 @@ static int openJumpTunnel(String &err) {
         if (xTaskCreate(jumpPumpTask, "jump-tunnel", 12288, tunnel, 1, nullptr) != pdPASS) {
             delete tunnel; err = "Not enough memory for jump"; break;
         }
-        Serial.printf("jump: tunnel via %s@%s to %s:%u open\n", jumpUser.c_str(), helperHost.c_str(), terminalHost.c_str(), terminalPort);
+        Log.printf("jump: tunnel via %s@%s to %s:%u open\n", jumpUser.c_str(), helperHost.c_str(), terminalHost.c_str(), terminalPort);
         return client;
     } while (false);
     if (listener >= 0) ::close(listener);
@@ -1372,7 +1373,7 @@ static void terminalTask(void *) {
             }
         }
         if (ssh_connect(session) != SSH_OK) {
-            Serial.printf("ssh connect %s:%u failed: %s\n", terminalActiveHost.c_str(), terminalPort, ssh_get_error(session));
+            Log.printf("ssh connect %s:%u failed: %s\n", terminalActiveHost.c_str(), terminalPort, ssh_get_error(session));
             message = "Connection failed; check VPN/LAN route"; break;
         }
         connected = true;
@@ -1396,7 +1397,7 @@ static void terminalTask(void *) {
             }
         }
         if (auth != SSH_AUTH_SUCCESS) {
-            Serial.printf("ssh login as %s failed (methods 0x%x): %s\n", sessionUser.c_str(), methods, ssh_get_error(session));
+            Log.printf("ssh login as %s failed (methods 0x%x): %s\n", sessionUser.c_str(), methods, ssh_get_error(session));
             message = !terminalKey.isEmpty() && (methods & SSH_AUTH_METHOD_PUBLICKEY) ? "Terminal key not authorised" :
                 (methods & (SSH_AUTH_METHOD_PASSWORD | SSH_AUTH_METHOD_INTERACTIVE)) ?
                 "SSH login rejected" : "Server allows key login only; add terminal key";
@@ -1457,7 +1458,7 @@ static void terminalTask(void *) {
     // libssh 0.10+ leaves caller-provided SSH_OPTIONS_FD sockets to the caller.
     if (bridgeFd >= 0) ::close(bridgeFd);
     TerminalOutput output = {};
-    Serial.printf("ssh terminal ended: %s\n", terminalStop.load() ? "Disconnected" : message);
+    Log.printf("ssh terminal ended: %s\n", terminalStop.load() ? "Disconnected" : message);
     snprintf(output.text, sizeof(output.text), "\r\n[%s]\r\n", terminalStop.load() ? "Disconnected" : message);
     output.length = strlen(output.text);
     output.done = true;
@@ -1534,7 +1535,7 @@ static void terminalKeys(const Keyboard_Class::KeysState &keys) {
                 // Remember the user name for next time.
                 if (vault.unlocked && terminalUser != (configDoc["terminal_user"] | "")) {
                     configDoc["terminal_user"] = terminalUser;
-                    if (!vault.save(configDoc)) Serial.println("vault: could not save terminal_user");
+                    if (!vault.save(configDoc)) Log.println("vault: could not save terminal_user");
                 }
                 sessionUser = terminalUser;
                 // With a terminal key or a passkey certificate there is no password to ask for.
@@ -1619,13 +1620,13 @@ static void wakeTask(void *) {
             ssh_options_set(session, SSH_OPTIONS_PORT, &port) != SSH_OK ||
             ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeout) != SSH_OK) break;
         if (ssh_connect(session) != SSH_OK) {
-            Serial.printf("ssh connect %s:%u failed: %s\n", activeHost.c_str(), port, ssh_get_error(session));
+            Log.printf("ssh connect %s:%u failed: %s\n", activeHost.c_str(), port, ssh_get_error(session));
             message = "SSH connection failed; check route"; break;
         }
         connected = true;
         if (!pinned(session, fingerprint)) { message = "Host key mismatch; wake blocked"; break; }
         if (authPublicKey(session, 1, privateKey, "wake") != SSH_AUTH_SUCCESS) {
-            Serial.printf("ssh key login as %s failed: %s\n", user.c_str(), ssh_get_error(session));
+            Log.printf("ssh key login as %s failed: %s\n", user.c_str(), ssh_get_error(session));
             message = "SSH key rejected"; break;
         }
         channel = ssh_channel_new(session);
@@ -1681,7 +1682,7 @@ static void wakeTask(void *) {
             } while (millis() - started < limit);
         }
         bool successfulExit = exitState == SSH_OK && exitCode == 0 && exitSignal == nullptr;
-        Serial.printf("helper: %s replied '%.60s' err='%s' exit=%d/%u eof=%d readFailed=%d\n", activeHost.c_str(), reply.c_str(), errText,
+        Log.printf("helper: %s replied '%.60s' err='%s' exit=%d/%u eof=%d readFailed=%d\n", activeHost.c_str(), reply.c_str(), errText,
             exitState, unsigned(exitCode), int(ssh_channel_is_eof(channel)), int(readFailed));
         if (exitSignal) ssh_string_free_char(exitSignal);
         String err(errText); err.trim();
@@ -1727,18 +1728,19 @@ static void watchdogProbeTask(void *) {
 // ============================================================================
 // Menu UI (Bruce-style lists: ;/. move, ENTER open, ` or DEL back)
 // ============================================================================
-enum class Screen { Main, Wifi, WifiStatus, NetDetail, Settings, Connections, Display, Security, About, Machines, Updates };
+enum class Screen { Main, Wifi, WifiStatus, NetDetail, Settings, Connections, Display, Security, About, Machines, Updates, Log };
 static Screen screen = Screen::Main;
 // Phone required and not approved: everything but Wi-Fi settings is covered.
 static bool gateLockScreen() {
     return gateLocked() && terminalMode == TerminalMode::Off &&
-        screen != Screen::Wifi && screen != Screen::WifiStatus && screen != Screen::NetDetail;
+        screen != Screen::Wifi && screen != Screen::WifiStatus && screen != Screen::NetDetail && screen != Screen::Log;
 }
 struct MenuItem {
     String label, value;
     std::function<void()> action;
 };
-static int menuSelection[11] = {}, menuTop[11] = {};
+static int menuSelection[12] = {}, menuTop[12] = {};
+static int logScroll = 0;   // Log screen: lines scrolled up from the newest
 static bool fieldEditing = false, fieldNumeric = false;
 static String fieldKey, fieldLabel, fieldInput;
 static String forgetName;      // network awaiting "Forget" confirmation
@@ -1812,6 +1814,7 @@ static const char *screenTitle(Screen s) {
     case Screen::Display: return "Display";
     case Screen::Security: return "Security";
     case Screen::About: return "About";
+    case Screen::Log: return "Log";
     case Screen::Machines: return "Machines";
     case Screen::Updates: return "Updates";
     }
@@ -1822,7 +1825,7 @@ static Screen parentOf(Screen s) {
     case Screen::WifiStatus: case Screen::NetDetail: return Screen::Wifi;
     case Screen::Updates: return Screen::Machines;
     case Screen::Wifi:
-    case Screen::Connections: case Screen::Display: case Screen::Security: case Screen::About: return Screen::Settings;
+    case Screen::Connections: case Screen::Display: case Screen::Security: case Screen::About: case Screen::Log: return Screen::Settings;
     default: return Screen::Main;
     }
 }
@@ -1867,7 +1870,7 @@ static bool saveHomeList() {
 }
 
 static void startWifiEdit(bool hotspot) {
-    Serial.printf("wifi: editing %s network\n", hotspot ? "hotspot" : "travel");
+    Log.printf("wifi: editing %s network\n", hotspot ? "hotspot" : "travel");
     homeNetworkRequested = false;
     editingHome = false; editingHotspot = hotspot;
     wifiEdit = WifiEdit::Ssid;
@@ -2072,6 +2075,7 @@ static std::vector<MenuItem> buildMenu() {
         break;
     case Screen::Wifi:
         m.push_back({"Status", online ? WiFi.SSID() : String("offline"), [] { screen = Screen::WifiStatus; }});
+        m.push_back({"Log", "", [] { logScroll = 0; screen = Screen::Log; }});
         for (auto &n : savedNets()) {
             bool current = online && WiFi.SSID() == n.name;
             String value = current ? String("connected") : netOff(n.name) ? String("off") : String("on");
@@ -2099,7 +2103,7 @@ static std::vector<MenuItem> buildMenu() {
             if (current) {
                 setNetOff(name, true); configureNetworks();
                 WiFi.disconnect(false, false); picker.request();
-                Serial.printf("wifi: '%s' turned off\n", name.c_str());
+                Log.printf("wifi: '%s' turned off\n", name.c_str());
                 status = name + " off; joining another network";
                 return;
             }
@@ -2108,7 +2112,7 @@ static std::vector<MenuItem> buildMenu() {
         }});
         m.push_back({"Auto-join", off ? "Off" : "On", [name, off] {
             setNetOff(name, !off); configureNetworks();
-            Serial.printf("wifi: '%s' auto-join %s\n", name.c_str(), off ? "on" : "off");
+            Log.printf("wifi: '%s' auto-join %s\n", name.c_str(), off ? "on" : "off");
             if (!off && WiFi.status() == WL_CONNECTED && WiFi.SSID() == name) { WiFi.disconnect(false, false); picker.request(); }
             status = name + (off ? " on" : " off");
         }});
@@ -2136,6 +2140,7 @@ static std::vector<MenuItem> buildMenu() {
         m.push_back({"Display", "", [] { screen = Screen::Display; }});
         m.push_back({"Security", vault.unlocked ? "PIN" : "off", [] { screen = Screen::Security; }});
         m.push_back({"Update", updateValue(), [] { updateAction(); }});
+        m.push_back({"Log", "what happened", [] { logScroll = 0; screen = Screen::Log; }});
         m.push_back({"About", APP_VERSION, [] { screen = Screen::About; }});
         break;
     }
@@ -2209,9 +2214,26 @@ static std::vector<MenuItem> buildMenu() {
                 saveConfigField("away_vpn", awayVpnAuto ? "off" : "auto", false);
                 status = awayVpnAuto ? "VPN on hotspot/unknown Wi-Fi" : "Away VPN off (restart to drop)"; }});
         break;
-    case Screen::WifiStatus: case Screen::About: break;
+    case Screen::WifiStatus: case Screen::About: case Screen::Log: break;
     }
     return m;
+}
+
+// Top of the Log screen: where the device is and whether it can reach home.
+static std::vector<String> logSummary() {
+    std::vector<String> l;
+    const bool online = WiFi.status() == WL_CONNECTED;
+    l.push_back(online ? String(atHome() ? "Home " : WiFi.SSID() == hotspotSsid ? "Hotspot " : "Travel ") + WiFi.SSID() + " " + WiFi.localIP().toString()
+                       : String("Wi-Fi offline"));
+    if (!BackupRoute::compiled()) l.push_back("Away VPN: not in this build");
+    else if (!backupRoute.configured) l.push_back("Away VPN: not set up");
+    else if (!vpnWanted()) l.push_back(String("Away VPN: ") + (awayVpnAuto ? "idle (not needed)" : "Off"));
+    else l.push_back(String(backupRoute.message()) + " -> " + backupRoute.endpoint);
+    if (!gateConfig.configured) l.push_back("Gate: not set up");
+    else l.push_back("Gate " + (gateConfig.address.isEmpty() ? gateConfig.host + " (DNS)" : gateConfig.address) + ":" + String(gateConfig.port));
+    if (online && !hotspotSsid.isEmpty() && WiFi.SSID() == hotspotSsid && !BackupRoute::compiled())
+        l.push_back("Hotspot has no route home: use travel router");
+    return l;
 }
 
 static std::vector<String> infoLines() {
@@ -2400,6 +2422,30 @@ static void drawMenu() {
         drawFooter("ENTER forget   other key: keep", ui::DIM);
         return;
     }
+    if (screen == Screen::Log) {
+        // Live summary first, then the log (newest at the bottom), wrapped to the screen.
+        const int cols = 39, rowH = 10, rows = (bottom - top - 2) / rowH;
+        std::vector<String> wrapped;
+        auto wrap = [&](const String &line) {
+            if (line.isEmpty()) { wrapped.push_back(""); return; }
+            for (int i = 0; i < int(line.length()); i += i ? cols - 2 : cols)
+                wrapped.push_back(i ? "  " + line.substring(i, i + cols - 2) : line.substring(0, cols));
+        };
+        for (auto &line : logSummary()) wrap(line);
+        const int summaryRows = wrapped.size();
+        wrapped.push_back("---------------------------------------");
+        for (auto &line : Log.lines()) wrap(line);
+        const int maxScroll = std::max(0, int(wrapped.size()) - rows);
+        if (logScroll > maxScroll) logScroll = maxScroll;
+        const int first = maxScroll - logScroll;
+        for (int r = 0; r < rows && first + r < int(wrapped.size()); ++r) {
+            const String &t = wrapped[first + r];
+            uint16_t c = t.indexOf("fail") >= 0 || t.indexOf("NOT") >= 0 || t.indexOf("refused") >= 0 ? ui::BAD : first + r < summaryRows ? ui::INK : ui::DIM;
+            ui::text(L, top + 2 + r * rowH, t, c);
+        }
+        drawFooter(logScroll ? "; older  . newer  ` back  (scrolled)" : "; older  . newer  C clear  ` back", ui::DIM);
+        return;
+    }
     if (screen == Screen::WifiStatus || screen == Screen::About) {
         int y = top + 3;
         for (auto &line : infoLines()) {   // "Label    value": label grey, value white
@@ -2459,8 +2505,17 @@ static void menuKeys(const Keyboard_Class::KeysState &keys) {
         String name = forgetName; forgetName = "";
         if (!keys.enter) { status = "Kept"; return; }
         if (!forgetNet(name)) { status = "Storage write failed"; return; }
-        Serial.printf("wifi: forgot '%s'\n", name.c_str());
+        Log.printf("wifi: forgot '%s'\n", name.c_str());
         screen = Screen::Wifi; status = "Forgot " + name;
+        return;
+    }
+    if (screen == Screen::Log) {
+        for (char c : pressedChars(keys)) {
+            if (c == ';') { logScroll += 3; return; }
+            if (c == '.') { logScroll = std::max(0, logScroll - 3); return; }
+            if (c == 'c' || c == 'C') { Log.clear(); logScroll = 0; status = "Log cleared"; return; }
+            if (c == '`' || c == ',') { screen = parentOf(screen); status = ""; return; }
+        }
         return;
     }
     auto items = buildMenu();
@@ -2503,16 +2558,16 @@ void setup() {
     auto cfg = M5.config();
     M5Cardputer.begin(cfg, true);
     Serial.begin(115200);
-    Serial.println("cardputer_wake: boot");
+    Log.println("cardputer_wake: boot");
     if (esp_reset_reason() != ESP_RST_SW || backupMagic != 0x43505747 || backupRequested > 1 ||
         !BackupRoute::compiled()) backupRequested = 0;
     backupMagic = 0x43505747;
-    Serial.printf("cardputer_wake: reset reason %d\n", int(esp_reset_reason()));
+    Log.printf("cardputer_wake: reset reason %d\n", int(esp_reset_reason()));
     {
         esp_reset_reason_t why = esp_reset_reason();
         bool crashed = why == ESP_RST_PANIC || why == ESP_RST_INT_WDT || why == ESP_RST_TASK_WDT || why == ESP_RST_WDT;
         if (crashed && vpnBreadcrumb[0] && strnlen(vpnBreadcrumb, sizeof(vpnBreadcrumb)) < sizeof(vpnBreadcrumb))
-            Serial.printf("cardputer_wake: crashed after vpn step '%s'\n", vpnBreadcrumb);
+            Log.printf("cardputer_wake: crashed after vpn step '%s'\n", vpnBreadcrumb);
         vpnBreadcrumb[0] = 0;
     }
     loadRotation();
@@ -2521,7 +2576,7 @@ void setup() {
     drawSplash();
     delay(900);
     lastActivity = millis();
-    Serial.printf("cardputer_wake: board %d, display %dx%d, rotation %d\n", int(M5.getBoard()),
+    Log.printf("cardputer_wake: board %d, display %dx%d, rotation %d\n", int(M5.getBoard()),
         int(M5Cardputer.Display.width()), int(M5Cardputer.Display.height()), int(rotation));
     results = xQueueCreate(1, sizeof(Result));
     if (!results) { status = "Not enough memory"; draw(); return; }
@@ -2556,7 +2611,7 @@ void setup() {
     // and SSH can be tested in this build too.
     ready = true;
     bool configLoaded = loadConfig();
-    if (!configLoaded) Serial.println(String("config not loaded: ") + status);
+    if (!configLoaded) Log.println(String("config not loaded: ") + status);
     startNetwork();
     status = configLoaded ? "Debug: wake.json loaded from SD" : "Diag: no SD config; H tests Wi-Fi";
 #else
@@ -2582,7 +2637,7 @@ void loop() {
     } else if (vault.unlocked && LOCK_MS[lockSetting] && !busy && !waitingForSsh &&
                terminalMode != TerminalMode::Running && millis() - lastActivity > LOCK_MS[lockSetting]) {
         // Auto-lock: restarting wipes the keys from RAM; the PIN is needed again.
-        Serial.println("vault: auto-lock after idle");
+        Log.println("vault: auto-lock after idle");
         ESP.restart();
     } else if (!screenAsleep && DIM_MS[dimSetting] && terminalMode != TerminalMode::Running &&
                millis() - lastActivity > DIM_MS[dimSetting]) {
@@ -2629,9 +2684,11 @@ void loop() {
         if (keyEvent) {
             auto keys = M5Cardputer.Keyboard.keysState();
             bool wifi = false, lock = false;
-            for (char c : keys.word) { if (c == 'w' || c == 'W') wifi = true; if (c == 'l' || c == 'L') lock = true; }
+            bool log = false;
+            for (char c : keys.word) { if (c == 'w' || c == 'W') wifi = true; if (c == 'l' || c == 'L') lock = true; if (c == 'g' || c == 'G') log = true; }
             if (lock) { status = "Locking; PIN needed"; draw(); delay(100); ESP.restart(); }
             else if (wifi) { screen = Screen::Wifi; status = ""; }
+            else if (log) { logScroll = 0; screen = Screen::Log; status = ""; }
             else if (keys.enter) gateNeedsApproval();
         }
         static uint32_t lockDraw = 0;
@@ -2663,7 +2720,7 @@ void loop() {
     }
     if (updates.finished.exchange(false)) {
         status = updates.message;
-        Serial.printf("update: %s\n", updates.message);
+        Log.printf("update: %s\n", updates.message);
         draw();
     } else if (updates.busy() && terminalMode == TerminalMode::Off) {
         static uint32_t lastUpdateDraw = 0;
@@ -2679,7 +2736,7 @@ void loop() {
                 draw(); return;
             }
         } else {
-        Serial.printf("helper: %s (accepted=%d)\n", result.message, int(result.accepted));
+        Log.printf("helper: %s (accepted=%d)\n", result.message, int(result.accepted));
         busy = false; status = result.message;
         if (helperJob == HelperJob::List) {
             std::vector<Target> parsed;
@@ -2724,11 +2781,11 @@ void loop() {
             if (WiFi.status() != WL_CONNECTED) { WiFi.disconnect(false, false); delay(150); }
             int foundCount = WiFi.scanNetworks(false);
             if (foundCount < 0) { WiFi.scanDelete(); delay(300); foundCount = WiFi.scanNetworks(false); }
-            Serial.printf("wifi scan result: %d\n", foundCount);
+            Log.printf("wifi scan result: %d\n", foundCount);
             scanCount = 0;
             for (int i = 0; i < foundCount; ++i) {
                 String found = WiFi.SSID(i);
-                Serial.printf("  '%s' channel %d signal %d security %d\n", found.c_str(),
+                Log.printf("  '%s' channel %d signal %d security %d\n", found.c_str(),
                     int(WiFi.channel(i)), int(WiFi.RSSI(i)), int(WiFi.encryptionType(i)));
                 if (found.isEmpty() || found.length() > 32) continue;
                 bool duplicate = false;
@@ -2784,9 +2841,11 @@ void loop() {
     static BackupRoute::State previousRouteState = BackupRoute::Idle;
     if (backupRoute.state.load() != previousRouteState) {
         previousRouteState = backupRoute.state.load(); status = backupRoute.message();
-        Serial.printf("vpn: state %s\n", status.c_str()); draw();
+        Log.printf("vpn: state %s\n", status.c_str()); draw();
     }
     if (connected != wasConnected) { wasConnected = connected; draw(); }
+    static uint32_t logDraw = 0;   // the Log screen updates itself
+    if (screen == Screen::Log && !busy && terminalMode == TerminalMode::Off && millis() - logDraw > 1000) { logDraw = millis(); draw(); }
     if (confirming && millis() - confirmAt > 10000) { confirming = connectAfterWake = false; status = ""; draw(); }
     if (ready && !busy && keyEvent) {
         auto &keys = M5Cardputer.Keyboard.keysState();
@@ -2809,7 +2868,7 @@ void loop() {
             if (scanState == ScanState::ShowList && keys.enter && selectedIndex == scanCount) {
                 bool hotspotMode = scanForHotspot, travelMode = scanForTravel;
                 scanState = ScanState::None; scanForHotspot = scanForTravel = false;
-                Serial.println("wifi: typing a network name");
+                Log.println("wifi: typing a network name");
                 joinAfterSave = false; askHomeAfterPassword = false;
                 if (hotspotMode || travelMode) startWifiEdit(hotspotMode);
                 else { editingHome = true; editingHotspot = false; wifiEdit = WifiEdit::Ssid; }
@@ -2821,7 +2880,7 @@ void loop() {
                 nextSsid = scanSsids[i];
                 memcpy(pendingBssid, scanBssid[i], 6); pendingChannel = scanChannel[i];
                 const int kind = netKind(nextSsid);
-                Serial.printf("wifi: picked '%s' ch %d rssi %d (%s)\n", nextSsid.c_str(), int(pendingChannel),
+                Log.printf("wifi: picked '%s' ch %d rssi %d (%s)\n", nextSsid.c_str(), int(pendingChannel),
                     int(scanRssi[i]), kind >= 0 ? "saved" : "new");
                 if (kind >= 0 && !hotspotMode && !travelMode) {
                     if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == nextSsid) status = "Already connected to " + nextSsid;
@@ -2855,14 +2914,14 @@ void loop() {
             size_t limit = wifiEdit == WifiEdit::Ssid ? 32 : 63;
             bool cancel = false;
             for (char c : keys.word) if (c == '`' && !keys.fn) cancel = true;
-            if (cancel) { wifiEdit = WifiEdit::None; wifiInput = ""; pendingPassword = ""; joinAfterSave = askHomeAfterPassword = false; status = "Wi-Fi unchanged"; Serial.println("wifi: entry cancelled"); draw(); return; }
+            if (cancel) { wifiEdit = WifiEdit::None; wifiInput = ""; pendingPassword = ""; joinAfterSave = askHomeAfterPassword = false; status = "Wi-Fi unchanged"; Log.println("wifi: entry cancelled"); draw(); return; }
             if (wifiEdit == WifiEdit::AskHome) {
                 int answer = -1;
                 for (char c : keys.word) { if (c == 'y' || c == 'Y') answer = 1; if (c == 'n' || c == 'N') answer = 0; }
                 if (answer < 0) { draw(); return; }
                 editingHome = answer == 1; editingHotspot = answer == 0;
                 wifiInput = pendingPassword; pendingPassword = "";
-                Serial.printf("wifi: '%s' saved as %s\n", nextSsid.c_str(), editingHome ? "home" : "away");
+                Log.printf("wifi: '%s' saved as %s\n", nextSsid.c_str(), editingHome ? "home" : "away");
                 status = "";
                 if (saveWifi()) {
                     picker.joinNow(nextSsid, wifiInput, pendingBssid, pendingChannel);
@@ -2884,13 +2943,13 @@ void loop() {
                 }
                 if (wifiEdit == WifiEdit::Ssid && !wifiInput.isEmpty()) {
                     nextSsid = wifiInput;
-                    Serial.printf("wifi: name '%s' entered (%s); asking password\n", nextSsid.c_str(),
+                    Log.printf("wifi: name '%s' entered (%s); asking password\n", nextSsid.c_str(),
                         editingHome ? "home" : editingHotspot ? "hotspot" : "travel");
                     wifiInput = "";
                     wifiEdit = WifiEdit::Password;
                 } else if (wifiEdit == WifiEdit::Password) {
                     status = "";
-                    Serial.printf("wifi: saving '%s' with %u-character password\n", nextSsid.c_str(), unsigned(wifiInput.length()));
+                    Log.printf("wifi: saving '%s' with %u-character password\n", nextSsid.c_str(), unsigned(wifiInput.length()));
                     if (saveWifi()) {
                         if (joinAfterSave) {
                             // Picked from the scan: join that exact access point now.

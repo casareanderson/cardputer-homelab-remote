@@ -175,7 +175,7 @@ static String get(const String &url, size_t maxBytes, size_t &total,
     http.end();
     if (gotOut) *gotOut = got;
     if (got == size_t(len)) return String();
-    Serial.printf("update: %s after %u of %u bytes\n", closed ? "connection closed" : "stalled 20 s",
+    Log.printf("update: %s after %u of %u bytes\n", closed ? "connection closed" : "stalled 20 s",
                   unsigned(offset + got), unsigned(total));
     return String("Download cut short at ") + String(unsigned((offset + got) / 1024)) + " KB (" +
            (closed ? "connection closed" : "stalled") + ")";
@@ -373,7 +373,7 @@ private:
             // signal (4 tries, waiting for Wi-Fi and backing off) before failing.
             for (int attempt = 0; attempt < 4; ++attempt) {
                 if (attempt) {
-                    Serial.printf("update: check attempt %d: %s\n", attempt, err.c_str());
+                    Log.printf("update: check attempt %d: %s\n", attempt, err.c_str());
                     setMessage("Retrying (" + wifiHint(err) + ")...");
                     delay(2000u << attempt);
                 }
@@ -409,7 +409,7 @@ private:
         if (homeConfig.configured) {
             String err = fetchManifest(true, best);
             have = err.isEmpty();
-            if (!have) { Serial.printf("update: home copy: %s\n", err.c_str()); setMessage("Checking GitHub..."); }
+            if (!have) { Log.printf("update: home copy: %s\n", err.c_str()); setMessage("Checking GitHub..."); }
         }
         if (!have || compareVersions(best.version, current) <= 0) {
             Manifest g;
@@ -418,7 +418,7 @@ private:
                 if (!have || compareVersions(g.version, best.version) > 0) best = g;
                 have = true;
             } else if (!have) { fail(err); return; }
-            else Serial.printf("update: GitHub: %s\n", err.c_str());
+            else Log.printf("update: GitHub: %s\n", err.c_str());
         }
         manifest = best;
         const char *from = best.home ? "home copy" : "GitHub";
@@ -453,7 +453,7 @@ private:
             if (was == id && have <= manifest.size) written = have;
         }
         if (written) {
-            Serial.printf("update: continuing %s from %u\n", manifest.tag.c_str(), unsigned(written));
+            Log.printf("update: continuing %s from %u\n", manifest.tag.c_str(), unsigned(written));
         } else {
             SD.remove(part); SD.remove(partId);
             if (SD.totalBytes() - SD.usedBytes() < uint64_t(manifest.size) + 1024 * 1024) { fail("SD card is full"); return; }
@@ -487,25 +487,25 @@ private:
             // The last partial block goes to the card only now, after the
             // HTTPS client is gone.
             if (!out.finish() && err.isEmpty()) err = "Could not write to SD";
-            if (out.error) Serial.printf("update: SD write error, errno %d\n", out.error);
+            if (out.error) Log.printf("update: SD write error, errno %d\n", out.error);
             // Trust the card, not the byte count: if fewer bytes landed than
             // arrived, the next try asks for the rest.
             const size_t onCard = partSize(part);
             if (onCard != written + got) {
-                Serial.printf("update: card has %u bytes, expected %u\n", unsigned(onCard), unsigned(written + got));
+                Log.printf("update: card has %u bytes, expected %u\n", unsigned(onCard), unsigned(written + got));
                 if (err.isEmpty()) err = "Could not write to SD";
             }
             got = onCard > written ? onCard - written : 0;
             if (err.isEmpty()) { fromHome = home; written = onCard; break; }
             if (home) {
-                Serial.printf("update: home copy: %s; GitHub from %u\n", err.c_str(), unsigned(written + got));
+                Log.printf("update: home copy: %s; GitHub from %u\n", err.c_str(), unsigned(written + got));
                 setMessage("Home copy " + err + ": GitHub from " + String(unsigned((written + got) / 1024)) + " KB...");
                 home = false; continue;
             }
             idle = got ? 0 : idle + 1;
             const bool sdErr = err == "Could not write to SD";
             if (!transient(err) && !sdErr) break;
-            Serial.printf("update: attempt %d: %s (RSSI %d); resuming at %u\n", attempt + 1, err.c_str(),
+            Log.printf("update: attempt %d: %s (RSSI %d); resuming at %u\n", attempt + 1, err.c_str(),
                           WiFi.RSSI(), unsigned(written + got));
             setMessage("Resuming at " + String(unsigned((written + got) / 1024)) + " KB (" +
                        (sdErr ? String("SD write retry") : signalNote().isEmpty() ? String("connection lost") : signalNote()) + ")...");
