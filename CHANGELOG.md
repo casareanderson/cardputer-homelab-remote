@@ -1,5 +1,24 @@
 # Changelog
 
+## LabLink 2026.12.14.1
+
+### Log screen
+- **Settings → Log** (also **Wi-Fi → Log**, and **G** on the "Phone approval
+  needed" screen) shows what the device has been doing, without a laptop.
+  The top lines show the network type (home, travel router or hotspot), the
+  Away VPN state (or that this build has none), and the gate address; under
+  them are the last 40 log lines (Wi-Fi, VPN, gate, updates, SSH) with the
+  time since boot. `;` older, `.` newer, `C` clears.
+- On a phone hotspot with the standard build it says so plainly: the hotspot
+  has no route home, so use the travel router (or the Away VPN build).
+- The log lives in RAM only and clears on restart. Keystrokes are never
+  written to it.
+
+### Installing
+- **On 2026.12.11.5 or later:** Settings → Update.
+- **On 2026.12.11.4 or earlier:** install `LabLink.bin` from the SD card with
+  Launcher.
+
 ## LabLink 2026.12.14
 
 ### Wi-Fi
