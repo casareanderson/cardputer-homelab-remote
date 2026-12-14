@@ -41,6 +41,7 @@
 #include <functional>
 #include "github_roots.h"
 #include "update_key.h"
+#include "update_util.h"
 
 #ifndef LABLINK_UPDATE_REPO
 #define LABLINK_UPDATE_REPO "casareanderson/cardputer-homelab-remote"
@@ -52,19 +53,6 @@ enum class State : uint8_t { Idle, Checking, UpToDate, Available, Downloading, S
 
 static const size_t MAX_MANIFEST = 2048, MAX_SIG = 160;
 static const uint32_t MIN_IMAGE = 64 * 1024, MAX_IMAGE = 3 * 1024 * 1024;
-
-// Numeric compare of "2026.12.10.1"-style versions: <0, 0, >0.
-static int compareVersions(const String &a, const String &b) {
-    int i = 0, j = 0;
-    while (i < int(a.length()) || j < int(b.length())) {
-        long x = 0, y = 0;
-        while (i < int(a.length()) && a[i] != '.') x = x * 10 + (a[i++] - '0');
-        while (j < int(b.length()) && b[j] != '.') y = y * 10 + (b[j++] - '0');
-        if (x != y) return x < y ? -1 : 1;
-        ++i; ++j;
-    }
-    return 0;
-}
 
 static bool validVersion(const String &v) {
     if (v.isEmpty() || v.length() > 20 || v[0] == '.' || v[v.length() - 1] == '.') return false;
@@ -288,6 +276,8 @@ struct PartWriter {
 
 struct Manifest { String version, tag; uint32_t size = 0; uint8_t sha[32] = {}; bool home = false; };
 
+static void pruneBackups();
+
 static bool hexBytes(const String &hex, uint8_t *out, size_t n) {
     if (hex.length() != n * 2) return false;
     for (size_t i = 0; i < n; ++i) {
@@ -411,18 +401,18 @@ private:
             have = err.isEmpty();
             if (!have) { Serial.printf("update: home copy: %s\n", err.c_str()); setMessage("Checking GitHub..."); }
         }
-        if (!have || compareVersions(best.version, current) <= 0) {
+        if (!have || update_util::compareVersions(best.version.c_str(), current.c_str()) <= 0) {
             Manifest g;
             String err = fetchManifest(false, g);
             if (err.isEmpty()) {
-                if (!have || compareVersions(g.version, best.version) > 0) best = g;
+                if (!have || update_util::compareVersions(g.version.c_str(), best.version.c_str()) > 0) best = g;
                 have = true;
             } else if (!have) { fail(err); return; }
             else Serial.printf("update: GitHub: %s\n", err.c_str());
         }
         manifest = best;
         const char *from = best.home ? "home copy" : "GitHub";
-        if (compareVersions(best.version, current) <= 0) {
+        if (update_util::compareVersions(best.version.c_str(), current.c_str()) <= 0) {
             setMessage("Up to date (" + current + ", " + from + ")"); state = State::UpToDate; return;
         }
         setMessage("v" + best.version + " ready to download (" + from + ")"); state = State::Available;
@@ -551,11 +541,31 @@ private:
             SD.remove(old);
             if (!SD.rename("/LabLink.bin", old)) { fail("Could not back up old LabLink.bin"); return; }
         }
+        pruneBackups();
         if (!SD.rename(part, "/LabLink.bin")) { fail("Could not save LabLink.bin"); return; }
         SD.remove(partId);
         setMessage("v" + manifest.version + " saved (" + (fromHome ? "home copy" : "GitHub") + "): install in Launcher");
         state = State::Saved;
     }
 };
+
+// Keep only the two newest backups in /bkp (LabLink-<version>.bin files).
+static void pruneBackups() {
+    File dir = SD.open("/bkp");
+    if (!dir) return;
+    std::vector<std::string> versions;
+    while (true) {
+        File f = dir.openNextFile();
+        if (!f) break;
+        String name = f.name();
+        std::string v = update_util::backupVersion(name.c_str());
+        if (!v.empty()) versions.push_back(v);
+        f.close();
+    }
+    dir.close();
+    std::vector<bool> remove = update_util::deleteOldest(versions);
+    for (size_t i = 0; i < versions.size(); ++i)
+        if (remove[i]) SD.remove(String("/bkp/LabLink-") + versions[i].c_str() + ".bin");
+}
 
 }  // namespace updater
