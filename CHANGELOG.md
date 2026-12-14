@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Wi-Fi
+- **Settings → Wi-Fi → + Add travel router** scans for nearby networks and
+  lets you pick the router from the list (with "type network name" still at
+  the bottom), like "+ Add phone hotspot". It used to go straight to typing
+  the name, and "Scan & join" could only save a network as Home or as the
+  phone hotspot, never as the travel router.
+
 ## LabLink 2026.12.11.5
 
 ### Updates on a weak signal

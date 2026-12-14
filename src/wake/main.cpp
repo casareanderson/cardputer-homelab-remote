@@ -98,6 +98,7 @@ static unsigned int port = 22;
 // WiFi scan state for H menu.
 enum class ScanState { None, Scanning, ShowList } scanState = ScanState::None;
 static bool scanForHotspot = false;
+static bool scanForTravel = false;    // scan list opened from "+ Add travel router"
 // (scanForHotspot: scan list opened from "Phone hotspot")
 static constexpr int MAX_SCAN = 10;  // rows that fit below the title, plus "type name"
 static String scanSsids[MAX_SCAN];   // strongest unique SSIDs (owned copies)
@@ -518,7 +519,7 @@ static void draw() {
         return;
     }
     if (scanState == ScanState::ShowList) {
-        drawHeader(scanForHotspot ? "Choose hotspot" : "Choose Wi-Fi");
+        drawHeader(scanForHotspot ? "Choose hotspot" : scanForTravel ? "Choose travel router" : "Choose Wi-Fi");
         const int top = 17, rowH = 11, visible = (d.height() - 13 - top) / rowH, rows = scanCount + 1;
         int first = selectedIndex >= visible ? selectedIndex - visible + 1 : 0;
         if (scanCount <= 0) ui::text(L, top + 2 + rowH, "No networks found; H rescans", ui::DIM);
@@ -1874,7 +1875,7 @@ static void startWifiEdit(bool hotspot) {
 }
 
 static void startScan() {
-    scanForHotspot = false;
+    scanForHotspot = scanForTravel = false;
     scanState = ScanState::Scanning;
     lastAttempt = millis() - 10000;
     status = "Scanning nearby Wi-Fi...";
@@ -2080,7 +2081,8 @@ static std::vector<MenuItem> buildMenu() {
         m.push_back({"Scan & join", "", [] { startScan(); }});
         if (hotspotSsid.isEmpty()) m.push_back({"+ Add phone hotspot", "", [] {
             startScan(); scanForHotspot = true; status = "Scanning for your hotspot (2.4 GHz)..."; }});
-        if (ssid.isEmpty()) m.push_back({"+ Add travel router", "", [] { startWifiEdit(false); }});
+        if (ssid.isEmpty()) m.push_back({"+ Add travel router", "", [] {
+            startScan(); scanForTravel = true; status = "Scanning for your travel router (2.4 GHz)..."; }});
         m.push_back({"Home only", homeNetworkRequested ? "On" : "Off", [] {
             homeNetworkRequested = !homeNetworkRequested; picker.request();
             status = homeNetworkRequested ? "Only Home networks" : "All saved networks"; }});
@@ -2742,7 +2744,7 @@ void loop() {
             selectedIndex = 0;
             scanState = ScanState::ShowList;
             status = foundCount < 0 ? "Wi-Fi scan failed; H retries" :
-                scanCount ? (scanForHotspot ? "Choose your phone hotspot" : "ENTER joins; * = saved") : "No Wi-Fi networks found";
+                scanCount ? (scanForHotspot ? "Choose your phone hotspot" : scanForTravel ? "Choose your travel router" : "ENTER joins; * = saved") : "No Wi-Fi networks found";
             draw();
             picker.request();
         }
@@ -2796,32 +2798,32 @@ void loop() {
         Serial.println(erasePressed(keys) ? 1 : 0);
         if (scanState == ScanState::ShowList) {
             for (char c : pressedChars(keys)) {
-                if ((keys.fn && (c == 'q' || c == 'Q')) || c == '`') { scanState = ScanState::None; scanForHotspot = false; status = ""; break; }
+                if ((keys.fn && (c == 'q' || c == 'Q')) || c == '`') { scanState = ScanState::None; scanForHotspot = scanForTravel = false; status = ""; break; }
                 if (keys.fn) continue;
                 // J/K, or the arrow-marked . and ; keys, move the selection.
                 // The extra last row (index scanCount) is "type network name".
                 if (c == 'j' || c == 'J' || c == '.') selectedIndex = (selectedIndex + 1) % (scanCount + 1);
                 else if (c == 'k' || c == 'K' || c == ';') selectedIndex = (selectedIndex + scanCount) % (scanCount + 1);
-                else if (c == 'h' || c == 'H') { scanState = ScanState::Scanning; status = "Scanning..."; lastAttempt = millis() - 10000; }  // keeps scanForHotspot
+                else if (c == 'h' || c == 'H') { scanState = ScanState::Scanning; status = "Scanning..."; lastAttempt = millis() - 10000; }  // keeps scanForHotspot / scanForTravel
             }
             if (scanState == ScanState::ShowList && keys.enter && selectedIndex == scanCount) {
-                bool hotspotMode = scanForHotspot;
-                scanState = ScanState::None; scanForHotspot = false;
+                bool hotspotMode = scanForHotspot, travelMode = scanForTravel;
+                scanState = ScanState::None; scanForHotspot = scanForTravel = false;
                 Serial.println("wifi: typing a network name");
                 joinAfterSave = false; askHomeAfterPassword = false;
-                if (hotspotMode) startWifiEdit(true);
+                if (hotspotMode || travelMode) startWifiEdit(hotspotMode);
                 else { editingHome = true; editingHotspot = false; wifiEdit = WifiEdit::Ssid; }
                 wifiInput = ""; status = "";
             } else if (scanState == ScanState::ShowList && keys.enter && selectedIndex >= 0 && selectedIndex < scanCount) {
                 const int i = selectedIndex;
-                const bool hotspotMode = scanForHotspot;
-                scanState = ScanState::None; scanForHotspot = false;
+                const bool hotspotMode = scanForHotspot, travelMode = scanForTravel;
+                scanState = ScanState::None; scanForHotspot = scanForTravel = false;
                 nextSsid = scanSsids[i];
                 memcpy(pendingBssid, scanBssid[i], 6); pendingChannel = scanChannel[i];
                 const int kind = netKind(nextSsid);
                 Serial.printf("wifi: picked '%s' ch %d rssi %d (%s)\n", nextSsid.c_str(), int(pendingChannel),
                     int(scanRssi[i]), kind >= 0 ? "saved" : "new");
-                if (kind >= 0 && !hotspotMode) {
+                if (kind >= 0 && !hotspotMode && !travelMode) {
                     if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == nextSsid) status = "Already connected to " + nextSsid;
                     else {
                         if (netOff(nextSsid)) { setNetOff(nextSsid, false); configureNetworks(); }
@@ -2830,8 +2832,8 @@ void loop() {
                         status = "Joining " + nextSsid + "...";
                     }
                 } else {
-                    if (hotspotMode) {
-                        // A network can't be both Home and the hotspot: Home turns the VPN off.
+                    if (hotspotMode || travelMode) {
+                        // A network can't be both Home and the hotspot or travel router.
                         for (int h = 0; h < homeCount; ++h) if (nextSsid == homeEntries[h].ssid) {
                             for (int j = h; j < homeCount - 1; ++j) homeEntries[j] = homeEntries[j + 1];
                             homeEntries[--homeCount] = HomeEntry();
@@ -2840,8 +2842,8 @@ void loop() {
                         }
                     }
                     homeNetworkRequested = false;
-                    editingHome = false; editingHotspot = hotspotMode;
-                    joinAfterSave = true; askHomeAfterPassword = !hotspotMode;
+                    editingHome = false; editingHotspot = hotspotMode;   // neither: the travel router
+                    joinAfterSave = true; askHomeAfterPassword = !hotspotMode && !travelMode;
                     wifiInput = ""; wifiEdit = WifiEdit::Password; status = "";
                 }
             }
