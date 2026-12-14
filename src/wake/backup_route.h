@@ -23,7 +23,7 @@ RTC_NOINIT_ATTR inline char vpnBreadcrumb[40];
 inline void vpnStep(const char *step) {
     strncpy(vpnBreadcrumb, step, sizeof(vpnBreadcrumb) - 1);
     vpnBreadcrumb[sizeof(vpnBreadcrumb) - 1] = 0;
-    Serial.printf("vpn: %s\n", step); Serial.flush();
+    Log.printf("vpn: %s\n", step); Serial.flush();
 }
 
 // One tunnel per boot. Never tear down a live lwIP netif that SSH may have used.
@@ -93,7 +93,7 @@ public:
             bool up = netif_default && wireguardif_peer_is_up(netif_default, 0, &peerIp, &peerPort) == ERR_OK;
             if (up != handshake || !handshakeLogged) {
                 handshake = up; handshakeLogged = true;
-                Serial.printf("vpn: handshake %s (endpoint %s:%u, netif %c%c)\n", up ? "done" : "NOT done yet",
+                Log.printf("vpn: handshake %s (endpoint %s:%u, netif %c%c)\n", up ? "done" : "NOT done yet",
                     ipaddr_ntoa(&peerIp), unsigned(peerPort),
                     netif_default ? netif_default->name[0] : '-', netif_default ? netif_default->name[1] : '-');
             }

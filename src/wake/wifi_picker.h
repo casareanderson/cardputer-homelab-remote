@@ -40,7 +40,7 @@ public:
     // isn't found or fails, so the normal choice takes over again.
     void prefer(const String &ssid) {
         preferred = ssid;
-        Serial.printf("wifi: picker will prefer '%s'\n", ssid.c_str());
+        Log.printf("wifi: picker will prefer '%s'\n", ssid.c_str());
         if (WiFi.status() == WL_CONNECTED && WiFi.SSID() != ssid) WiFi.disconnect(false, false);
         state = State::Idle; nextTry = 0;
     }
@@ -51,7 +51,7 @@ public:
         if (WiFi.status() == WL_CONNECTED || state == State::Joining) WiFi.disconnect(false, false);
         if (state == State::Scanning) WiFi.scanDelete();
         targetSsid = ssid; memcpy(bssid, ap, 6);
-        Serial.printf("wifi: joining '%s' now on ch %d (%u-character password)\n", ssid.c_str(), int(channel), unsigned(pass.length()));
+        Log.printf("wifi: joining '%s' now on ch %d (%u-character password)\n", ssid.c_str(), int(channel), unsigned(pass.length()));
         failPending = false; failReason = 0;
         WiFi.begin(ssid.c_str(), pass.c_str(), channel, bssid, true);
         joinStarted = millis(); state = State::Joining;
@@ -75,7 +75,7 @@ public:
 
     void tick(bool homeOnly) {
         if (WiFi.status() == WL_CONNECTED) {
-            if (state == State::Joining) Serial.printf("wifi: picker joined in %lu ms\n", millis() - joinStarted);
+            if (state == State::Joining) Log.printf("wifi: picker joined in %lu ms\n", millis() - joinStarted);
             if (!wasConnected) remember(WiFi.SSID(), WiFi.BSSID(), WiFi.channel());
             if (!preferred.isEmpty() && WiFi.SSID() == preferred) preferred = "";
             wasConnected = true;
@@ -99,7 +99,7 @@ public:
                     if (!preferred.isEmpty() && (!net || net->ssid != preferred)) continue;
                     if (!net || (pass == 0 && !net->home && preferred.isEmpty()) || isBad(k.bssid, now)) continue;
                     targetSsid = net->ssid; memcpy(bssid, k.bssid, 6);
-                    Serial.printf("wifi: picker joining remembered '%s' %02x:%02x:%02x:%02x:%02x:%02x ch %d\n",
+                    Log.printf("wifi: picker joining remembered '%s' %02x:%02x:%02x:%02x:%02x:%02x ch %d\n",
                         targetSsid.c_str(), bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5], int(k.channel));
                     failReason = 0;
                     WiFi.begin(net->ssid.c_str(), net->pass.c_str(), k.channel, bssid, true);
@@ -111,23 +111,23 @@ public:
             // scan on this device takes ~7 s, so 500 ms gives a 10 s limit
             // (300 ms gave 6 s and every scan was reported as failed).
             if (WiFi.scanNetworks(true, false, false, 500) == WIFI_SCAN_FAILED) {
-                Serial.println("wifi: picker scan could not start"); nextTry = now + 2000; return;
+                Log.println("wifi: picker scan could not start"); nextTry = now + 2000; return;
             }
             scanStarted = now;
             state = State::Scanning;
-            Serial.printf("wifi: picker scanning%s\n", preferred.isEmpty() ? "" : (" for '" + preferred + "'").c_str());
+            Log.printf("wifi: picker scanning%s\n", preferred.isEmpty() ? "" : (" for '" + preferred + "'").c_str());
             return;
         }
         case State::Scanning: {
             int16_t n = WiFi.scanComplete();
             if (n == WIFI_SCAN_RUNNING) {
                 if (now - scanStarted < 15000) return;
-                Serial.println("wifi: picker scan stuck; restarting it");
+                Log.println("wifi: picker scan stuck; restarting it");
                 WiFi.scanDelete(); state = State::Idle; nextTry = now + 500;
                 return;
             }
             state = State::Idle;
-            Serial.printf("wifi: picker scan %d networks in %lu ms\n", int(n), now - scanStarted);
+            Log.printf("wifi: picker scan %d networks in %lu ms\n", int(n), now - scanStarted);
             if (n < 0) { WiFi.scanDelete(); nextTry = now + 1000; return; }
             int best = -1, bestScore = -1000, hidden = 0;
             const Net *bestNet = nullptr;
@@ -141,7 +141,7 @@ public:
             }
             if (best < 0 && !preferred.isEmpty()) {
                 WiFi.scanDelete();
-                Serial.printf("wifi: preferred '%s' not found; back to normal choice\n", preferred.c_str());
+                Log.printf("wifi: preferred '%s' not found; back to normal choice\n", preferred.c_str());
                 missed = preferred + " not found (hotspot on? 2.4 GHz?)";
                 preferred = ""; nextTry = now + 300;
                 return;
@@ -151,13 +151,13 @@ public:
                 // Everything known is marked bad: forget the marks and retry.
                 if (hidden) { for (auto &b : bad) b.until = 0; nextTry = now + 1000; }
                 else nextTry = now + 5000;
-                Serial.printf("wifi: picker found no saved network%s\n", hidden ? " (all marked bad; clearing)" : "");
+                Log.printf("wifi: picker found no saved network%s\n", hidden ? " (all marked bad; clearing)" : "");
                 return;
             }
             memcpy(bssid, WiFi.BSSID(best), 6);
             int32_t channel = WiFi.channel(best);
             targetSsid = bestNet->ssid;
-            Serial.printf("wifi: picker joining '%s' %s ch %d rssi %d\n", targetSsid.c_str(),
+            Log.printf("wifi: picker joining '%s' %s ch %d rssi %d\n", targetSsid.c_str(),
                 WiFi.BSSIDstr(best).c_str(), int(channel), int(WiFi.RSSI(best)));
             WiFi.scanDelete();
             failPending = false; failReason = 0;
@@ -178,13 +178,13 @@ public:
             if (!hardFail && !timedOut) return;
             markBad(bssid, now + (failReason == 202 ? 600000 : 60000));
             if (!preferred.isEmpty()) {
-                Serial.printf("wifi: preferred '%s' failed (reason %d); back to normal choice\n", preferred.c_str(), int(failReason));
+                Log.printf("wifi: preferred '%s' failed (reason %d); back to normal choice\n", preferred.c_str(), int(failReason));
                 uint8_t r = failReason;
                 missed = preferred + (r == 15 || r == 202 || r == 204 ? ": wrong password?" :
                     r == 201 ? ": not found" : timedOut ? ": no answer" : ": failed (" + String(r) + ")");
                 preferred = "";
             }
-            Serial.printf("wifi: picker %s on %02x:%02x:%02x:%02x:%02x:%02x; trying next\n",
+            Log.printf("wifi: picker %s on %02x:%02x:%02x:%02x:%02x:%02x; trying next\n",
                 hardFail ? "failed" : "timed out", bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
             WiFi.disconnect(false, false);
             state = State::Idle; nextTry = now + 300;
@@ -224,7 +224,7 @@ private:
         strncpy(slot->ssid, ssid.c_str(), 32); memcpy(slot->bssid, b, 6); slot->channel = channel;
         Preferences p;
         if (p.begin("wake_wifi", false)) { p.putBytes("known", known, sizeof(known)); p.end(); }
-        Serial.printf("wifi: remembered '%s' ch %d\n", slot->ssid, int(channel));
+        Log.printf("wifi: remembered '%s' ch %d\n", slot->ssid, int(channel));
     }
     std::vector<Net> nets;
     Bad bad[8] = {};
