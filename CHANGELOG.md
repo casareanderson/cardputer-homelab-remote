@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## LabLink 2026.12.14
 
 ### Wi-Fi
 - **Settings → Wi-Fi → + Add travel router** scans for nearby networks and
@@ -8,6 +8,11 @@
   the bottom), like "+ Add phone hotspot". It used to go straight to typing
   the name, and "Scan & join" could only save a network as Home or as the
   phone hotspot, never as the travel router.
+
+### Installing
+- **On 2026.12.11.5:** Settings → Update.
+- **On 2026.12.11.4 or earlier:** install `LabLink.bin` from the SD card with
+  Launcher (their on-device updater can save a short file).
 
 ## LabLink 2026.12.11.5
 
