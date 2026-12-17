@@ -66,7 +66,7 @@ static String terminalRoute = "auto", jumpUser = "cardputer-jump";
 // helper that sends the wake packet and relays the jump. Set in the config.
 static String serverName = "Server", helperName = "Helper";
 static constexpr const char *APP_NAME = "LabLink";
-static constexpr const char *APP_VERSION = "2026.12.14.1";
+static constexpr const char *APP_VERSION = "2026.12.17";
 static unsigned int terminalPort = 22;
 static uint8_t terminalFontSize = 1;
 static std::atomic<unsigned int> terminalDimensions{40u << 16 | 13u};
@@ -445,7 +445,7 @@ static void draw() {
         ui::bold();
         ui::text(L, 30, "ENTER  ask phone");
         ui::text(L, 52, "W      Wi-Fi");
-        ui::text(L, 74, "L      lock    G  log");
+        ui::text(L, 74, "L      lock");
         ui::body();
         ui::text(L, 100, WiFi.status() == WL_CONNECTED ? "Online: " + WiFi.SSID() : String("Offline: pick Wi-Fi with W"), ui::DIM);
         statusFooter("Approve on your phone to continue");
@@ -1822,10 +1822,10 @@ static const char *screenTitle(Screen s) {
 }
 static Screen parentOf(Screen s) {
     switch (s) {
-    case Screen::WifiStatus: case Screen::NetDetail: return Screen::Wifi;
+    case Screen::WifiStatus: case Screen::NetDetail: case Screen::Log: return Screen::Wifi;
     case Screen::Updates: return Screen::Machines;
     case Screen::Wifi:
-    case Screen::Connections: case Screen::Display: case Screen::Security: case Screen::About: case Screen::Log: return Screen::Settings;
+    case Screen::Connections: case Screen::Display: case Screen::Security: case Screen::About: return Screen::Settings;
     default: return Screen::Main;
     }
 }
@@ -2075,7 +2075,7 @@ static std::vector<MenuItem> buildMenu() {
         break;
     case Screen::Wifi:
         m.push_back({"Status", online ? WiFi.SSID() : String("offline"), [] { screen = Screen::WifiStatus; }});
-        m.push_back({"Log", "", [] { logScroll = 0; screen = Screen::Log; }});
+        m.push_back({"Log", "what happened", [] { logScroll = 0; screen = Screen::Log; }});
         for (auto &n : savedNets()) {
             bool current = online && WiFi.SSID() == n.name;
             String value = current ? String("connected") : netOff(n.name) ? String("off") : String("on");
@@ -2140,7 +2140,6 @@ static std::vector<MenuItem> buildMenu() {
         m.push_back({"Display", "", [] { screen = Screen::Display; }});
         m.push_back({"Security", vault.unlocked ? "PIN" : "off", [] { screen = Screen::Security; }});
         m.push_back({"Update", updateValue(), [] { updateAction(); }});
-        m.push_back({"Log", "what happened", [] { logScroll = 0; screen = Screen::Log; }});
         m.push_back({"About", APP_VERSION, [] { screen = Screen::About; }});
         break;
     }
@@ -2231,8 +2230,8 @@ static std::vector<String> logSummary() {
     else l.push_back(String(backupRoute.message()) + " -> " + backupRoute.endpoint);
     if (!gateConfig.configured) l.push_back("Gate: not set up");
     else l.push_back("Gate " + (gateConfig.address.isEmpty() ? gateConfig.host + " (DNS)" : gateConfig.address) + ":" + String(gateConfig.port));
-    if (online && !hotspotSsid.isEmpty() && WiFi.SSID() == hotspotSsid && !BackupRoute::compiled())
-        l.push_back("Hotspot has no route home: use travel router");
+    if (online && !hotspotSsid.isEmpty() && WiFi.SSID() == hotspotSsid && !backupRoute.configured)
+        l.push_back("Hotspot has no route home: set up Away VPN");
     return l;
 }
 
@@ -2684,11 +2683,9 @@ void loop() {
         if (keyEvent) {
             auto keys = M5Cardputer.Keyboard.keysState();
             bool wifi = false, lock = false;
-            bool log = false;
-            for (char c : keys.word) { if (c == 'w' || c == 'W') wifi = true; if (c == 'l' || c == 'L') lock = true; if (c == 'g' || c == 'G') log = true; }
+            for (char c : keys.word) { if (c == 'w' || c == 'W') wifi = true; if (c == 'l' || c == 'L') lock = true; }
             if (lock) { status = "Locking; PIN needed"; draw(); delay(100); ESP.restart(); }
             else if (wifi) { screen = Screen::Wifi; status = ""; }
-            else if (log) { logScroll = 0; screen = Screen::Log; status = ""; }
             else if (keys.enter) gateNeedsApproval();
         }
         static uint32_t lockDraw = 0;

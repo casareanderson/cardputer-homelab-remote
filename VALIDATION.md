@@ -145,7 +145,8 @@ Device identifiers, addresses and credentials are intentionally omitted.
   tested on a Cardputer ADV (see above). Do not reboot a server merely to
   manufacture a wake test.
 - The away VPN (`cardputer_wake_wg`) was tested over a phone hotspot on
-  10 December 2026; it stays a separate experimental build. The jump route has
+  10 December 2026 as a separate build. It is in the normal build from
+  2026.12.17, which has not been tested on hardware yet. The jump route has
   not been tested on hardware.
 - Vault power-loss recovery and all live-network failure paths were not tested.
 - Licence audit: **addressed in this candidate.** `LICENSE` (MIT) covers the

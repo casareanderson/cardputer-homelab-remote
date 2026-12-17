@@ -105,7 +105,7 @@ PIN vault (new recovery code, new PIN).
 | `helper_name` | text | `Helper` | Name shown on screen for the always-on helper. |
 | `terminal_route` | `auto`, `direct`, `jump` | `auto` | How SSH reaches the server: `direct`, through the helper (`jump`), or direct first with the jump as fallback (`auto`). See [Jump route](#jump-route). |
 | `jump_user` | user name | `cardputer-jump` | Restricted account on the helper used for the jump route. |
-| `away_vpn` | `auto`, `off` | `auto` | `cardputer_wake_wg` build only: start the away VPN on non-home Wi-Fi. See [Away VPN](#away-vpn-experimental). |
+| `away_vpn` | `auto`, `off` | `auto` | Start the away VPN on non-home Wi-Fi, once a VPN profile is in the vault. See [Away VPN](#away-vpn). |
 
 Most fields can also be edited on the device under Settings.
 
@@ -165,10 +165,11 @@ Use your server's numeric address and SSH port (`terminal_host` and
 `terminal_port`) in `permitopen`. Set `terminal_route` to `jump` to always use
 it, or leave `auto`. The jump route has not been tested on hardware yet.
 
-## Away VPN (experimental)
+## Away VPN
 
-The separate `cardputer_wake_wg` build adds direct WireGuard to a home router.
-It is not part of the release image.
+LabLink can open a WireGuard tunnel straight to your home router. It is part of
+the normal release from 2026.12.17 and does nothing until you import a profile.
+It is new and lightly tested: keep another way into your servers.
 
 - It starts automatically on Wi-Fi that is neither a home network nor the
   travel router (for example a phone hotspot), unless `away_vpn` is `off`.
@@ -190,6 +191,11 @@ It is not part of the release image.
   `AllowUsers` (for example `AllowUsers youruser@192.0.2.50`) and in the key's
   `from=` list.
 - WireGuard needs a reachable endpoint; it does not bypass CGNAT by itself.
+- While the tunnel is up, all LabLink traffic goes through it. If your router
+  gives the device no Internet access, Settings > Update works away from home
+  only with an update copy on your gate.
+- On the router, limit the device to the hosts and ports it needs (the gate and
+  SSH).
 
 ## Firmware updates
 

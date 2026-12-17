@@ -13,6 +13,7 @@
 #include <WireGuard-ESP32.h>
 extern "C" {
 #include "wireguardif.h"
+#include "wireguard-platform.h"
 }
 #include <lwip/netif.h>
 #endif
@@ -133,6 +134,9 @@ private:
         bool ok = false;
 #ifdef CARDPUTER_WIREGUARD
         IPAddress ip;
+        // WireGuard-ESP32 0.1.5 draws random bytes in begin() before it seeds its
+        // generator. Seed it first; the call does nothing the second time.
+        wireguard_platform_init();
         vpnStep("wireguard.begin");
         if (ip.fromString(self->address)) ok = self->wireguard.begin(ip, self->privateKey.c_str(),
             self->endpoint.c_str(), self->publicKey.c_str(), self->endpointPort);

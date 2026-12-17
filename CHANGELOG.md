@@ -1,5 +1,29 @@
 # Changelog
 
+## LabLink 2026.12.17
+
+### Away VPN in the normal release
+- The WireGuard away VPN is now part of `LabLink.bin`, so **Settings → Update**
+  installs it and later updates keep it. The separate `cardputer_wake_wg` build
+  is gone.
+- It does nothing until a VPN profile (`/backup_wg.json`) is imported from the
+  SD card. See [SETUP.md](SETUP.md#away-vpn).
+- The VPN library's random generator is seeded before its first use.
+- On a phone hotspot with no VPN profile, the Log screen says to set up the
+  Away VPN.
+- Not tested on a Cardputer yet. An earlier separate build connected over a
+  phone hotspot on 10 December.
+
+### Log
+- **Log** is now only under **Settings → Wi-Fi**. It is gone from the main
+  Settings list, and the `G` shortcut is gone from the "Phone approval needed"
+  screen, where it didn't fit: press `W` for Wi-Fi, then open Log.
+
+### Installing
+- **On 2026.12.11.5 or later:** Settings → Update.
+- **On 2026.12.11.4 or earlier:** install `LabLink.bin` from the SD card with
+  Launcher.
+
 ## LabLink 2026.12.14.1
 
 ### Log screen
