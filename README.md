@@ -35,8 +35,8 @@ What changed in each release is in [CHANGELOG.md](CHANGELOG.md).
 - **Host keys pinned.** Every SSH connection checks the server's SHA-256 host
   key fingerprint before logging in.
 - **Home, travel router and hotspot.** Saved Wi-Fi profiles, a Wi-Fi scanner,
-  a jump route through a helper, and an experimental WireGuard VPN that starts
-  by itself away from home.
+  a jump route through a helper, and a WireGuard VPN that starts by itself away
+  from home once you add a profile.
 - **Encrypted SD backups.** `K` writes `wake.vault` to the SD card; a wiped or
   replacement device restores from it with the recovery code.
 - **Agent Chat.** One button opens the AI tools on your server (Ollama,
@@ -64,7 +64,7 @@ The full boundary and its limits are in [SECURITY.md](SECURITY.md).
 - A small always-on machine on the same network (a Raspberry Pi, NAS or
   similar) to run the wake helper, and optionally the passkey gate.
 - For away-from-home use: a travel router with a VPN home, or WireGuard on your
-  home router (experimental build).
+  home router.
 - Optional: [M5Launcher](https://github.com/bmorcelli/Launcher), to keep
   LabLink alongside other firmware.
 
@@ -192,10 +192,10 @@ set `AGENT_CHAT_ONLY` (for example `"ollama"`). Setup:
   if it were at home.
 - **Jump route**: SSH through the helper to a server that is only reachable
   inside your network. See [SETUP.md](SETUP.md#jump-route).
-- **Away VPN (experimental)**: the `cardputer_wake_wg` build starts WireGuard to
-  your home router on any Wi-Fi that isn't home or the travel router (for
-  example a phone hotspot). It is not part of the release assets; build it
-  yourself. See [SETUP.md](SETUP.md#away-vpn-experimental).
+- **Away VPN**: WireGuard to your home router, started on any Wi-Fi that isn't
+  home or the travel router (for example a phone hotspot). Built in from
+  2026.12.17 and off until you import a profile; still lightly tested. See
+  [SETUP.md](SETUP.md#away-vpn).
 
 ## Backups and recovery
 
@@ -239,7 +239,6 @@ Use Python 3.13, PlatformIO 6.2.0+ and the versions pinned in `platformio.ini`.
 python -m pip install -r requirements-build.lock
 python -m unittest discover -s tools -p 'test_*.py'
 pio run -e cardputer_wake        # release image
-pio run -e cardputer_wake_wg     # optional: experimental away VPN
 ```
 
 Uploads use `upload_speed = 115200` and `--no-stub`; faster settings drop the

@@ -77,7 +77,7 @@ cancellation, replay behaviour and bounded parser/protocol input. A private LAN
 deployment also passed authenticated status/wake, invalid-key and replay tests,
 SSH relay host-key verification, and monitor-cycle read-back. This does not test
 vault power-loss recovery or every live-network failure path. The Cardputer UI,
-PIN vault, wake and SSH were tested on a Cardputer ADV, and the experimental
-away VPN over a phone hotspot (see VALIDATION.md); the jump route is not yet
+PIN vault, wake and SSH were tested on a Cardputer ADV, and the
+away VPN (as a separate test build) over a phone hotspot (see VALIDATION.md); the jump route is not yet
 tested on hardware. No public Internet exposure or CGNAT traversal is implied by
 a successful test.
