@@ -32,7 +32,7 @@ inline void vpnStep(const char *step) {
 // Switching/retrying the backup route is an explicit reboot and vault unlock.
 class BackupRoute {
 public:
-    enum State { Idle, Clock, Starting, Ready, Failed, Lost };
+    enum State { Idle, Clock, Starting, Ready, Failed, Lost, Clash };
     std::atomic<State> state{Idle};
     String address, privateKey, publicKey, endpoint;
     unsigned int endpointPort = 0;
@@ -68,13 +68,18 @@ public:
         endpointPort = port;
         configured = true; return true;
     }
-    void tick(bool enabled, bool connected, bool home) {
+    // `clash`: this Wi-Fi uses the same addresses as home, so traffic meant for
+    // home would go to machines on this network instead of through the tunnel.
+    void tick(bool enabled, bool connected, bool home, bool clash) {
         State current = state.load();
         if (!connected) {
             if (current == Ready || current == Starting || current == Clock) state.store(Lost);
+            if (current == Clash) state.store(Idle);
             return;
         }
+        if (current == Clash && (!clash || home)) { state.store(Idle); current = Idle; }
         if (!enabled || home || !compiled() || !configured) return;
+        if (current == Idle && clash) { state.store(Clash); return; }
         if (current == Idle) {
             vpnStep("clock sync");
             configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
@@ -125,6 +130,7 @@ public:
             case Starting: return "Away VPN: starting...";
             case Ready: return handshake ? "Away VPN connected" : "Away VPN up; waiting for server";
             case Failed: return "Away VPN failed; L restarts to retry";
+            case Clash: return "This Wi-Fi clashes with home; use another";
             case Lost: return "Wi-Fi lost; L restarts the VPN";
             default: return "Away VPN selected";
         }

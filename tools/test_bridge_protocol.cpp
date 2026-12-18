@@ -1,8 +1,17 @@
 #include "../src/wake/bridge_protocol.h"
+#include "../src/wake/cert_dates.h"
 #include "../src/wake/gate_cert.h"
 #include "../src/wake/net_quality.h"
 #include <cassert>
 int main() {
+    {   // certificate end dates
+        using namespace certdates;
+        assert(epoch(1970, 1, 1, 0, 0, 0) == 0 && epoch(2026, 12, 18, 0, 0, 0) == FLOOR);
+        assert(epoch(2028, 2, 29, 23, 59, 59) == 1835481599);
+        assert(!expired(FLOOR + 10, 0) && expired(FLOOR - 1, 0));          // clock unset
+        assert(expired(FLOOR + 10, FLOOR + 11) && !expired(FLOOR + 10, FLOOR + 10));
+    }
+
     uint8_t key[32];
     assert(wdcp::parseKey("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", key));
     const std::string nonce(64, 'a');

@@ -27,7 +27,13 @@ keys stored on the device:
 - **TLS to the gate** is checked against ISRG Root X1 (X2 as a spare) and the
   gate's host name. The leaf certificate is not pinned, so renewals keep
   working; an optional fixed IPv4 address avoids DNS over the VPN without
-  skipping the host-name check.
+  skipping the host-name check. An expired certificate is refused; until the clock
+  is set, or if it is set back, the build date is used instead.
+- **Away VPN routing:** only traffic to addresses outside the current Wi-Fi goes
+  through the tunnel, so LabLink won't start it on a network that uses the same
+  addresses as home.
+- **Auto-lock** also covers SSH sessions: 30 minutes without a key press, unless
+  auto-lock is off.
 - **Phone required** (Settings > Security): after the PIN, only Wi-Fi settings
   are reachable until the phone approves, and stored keys are never used. If the
   gate can't be reached, access stays blocked.

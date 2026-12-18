@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #pragma once
+#include "cert_dates.h"
 #include "gate_cert.h"
 #include "net_quality.h"
 #include "wifi_awake.h"
@@ -144,6 +145,10 @@ static int http(const Config &c, const char *method, const String &path, const S
                 const String &bearer, String &response, String &err) {
     response = "";
     WifiAwake awake;
+    static bool clockAsked = false;   // in the background; the build date is used until it is set
+    if (!clockAsked && time(nullptr) < certdates::FLOOR) {
+        clockAsked = true; configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
+    }
     WiFiClientSecure tls;
     tls.setTimeout(10); tls.setHandshakeTimeout(15);
     IPAddress ip;
@@ -158,6 +163,14 @@ static int http(const Config &c, const char *method, const String &path, const S
             return LINK_FAILED;
         }
         err = e ? "Gate TLS check failed" : "Gate unreachable"; return -1;
+    }
+    // The chain and host name are already checked; the end date is not.
+    const mbedtls_x509_crt *leaf = tls.getPeerCertificate();
+    if (!leaf) { err = "Gate TLS check failed"; return -1; }
+    const mbedtls_x509_time &end = leaf->valid_to;
+    if (certdates::expired(certdates::epoch(end.year, end.mon, end.day, end.hour, end.min, end.sec), time(nullptr))) {
+        Log.printf("gate: certificate ended %04d-%02d-%02d\n", end.year, end.mon, end.day);
+        err = "Gate certificate has expired"; return -1;
     }
     String req = String(method) + " " + path + " HTTP/1.1\r\nHost: " + c.host +
         (c.port == 443 ? String("") : ":" + String(c.port)) +

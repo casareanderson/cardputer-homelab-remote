@@ -70,7 +70,7 @@ static String terminalRoute = "auto", jumpUser = "cardputer-jump";
 // helper that sends the wake packet and relays the jump. Set in the config.
 static String serverName = "Server", helperName = "Helper";
 static constexpr const char *APP_NAME = "LabLink";
-static constexpr const char *APP_VERSION = "2026.12.17.2";
+static constexpr const char *APP_VERSION = "2026.12.17.3";
 static unsigned int terminalPort = 22;
 static uint8_t terminalFontSize = 1;
 static std::atomic<unsigned int> terminalDimensions{40u << 16 | 13u};
@@ -1906,8 +1906,20 @@ static const uint8_t BRIGHTNESS[] = {255, 170, 100, 45};
 static const char *BRIGHTNESS_NAME[] = {"100%", "66%", "40%", "18%"};
 static const uint32_t DIM_MS[] = {0, 30000, 60000, 300000};
 static const char *DIM_NAME[] = {"Never", "30 s", "1 min", "5 min"};
+// True when an address we use at home belongs to the network we're on now.
+static bool clashesWithHome() {
+    const uint32_t mask = WiFi.subnetMask(), here = WiFi.localIP();
+    if (!mask || !here) return false;
+    for (const String *target : {&host, &homeHost, &terminalHost, &terminalAwayHost, &gateConfig.address}) {
+        IPAddress ip;
+        if (ip.fromString(*target) && (uint32_t(ip) & mask) == (here & mask)) return true;
+    }
+    return false;
+}
+
 static uint8_t lockSetting = 2;   // index into LOCK_MS
 static const uint32_t LOCK_MS[] = {0, 300000, 600000, 1800000};
+static constexpr uint32_t SSH_LOCK_MS = 1800000;   // no key pressed during an SSH session
 static const char *LOCK_NAME[] = {"Never", "5 min", "10 min", "30 min"};
 static bool screenAsleep = false;
 
@@ -2764,7 +2776,7 @@ void loop() {
             delay(150); M5Cardputer.update(); return;
         }
     } else if (vault.unlocked && LOCK_MS[lockSetting] && !busy && !waitingForSsh &&
-               terminalMode != TerminalMode::Running && millis() - lastActivity > LOCK_MS[lockSetting]) {
+               millis() - lastActivity > (terminalMode == TerminalMode::Running ? SSH_LOCK_MS : LOCK_MS[lockSetting])) {
         // Auto-lock: restarting wipes the keys from RAM; the PIN is needed again.
         Log.println("vault: auto-lock after idle");
         secureRestart();
@@ -2965,7 +2977,7 @@ void loop() {
         }
         delay(20); return;
     }
-    backupRoute.tick(vpnWanted(), connected, atHome());
+    backupRoute.tick(vpnWanted(), connected, atHome(), connected && clashesWithHome());
     static BackupRoute::State previousRouteState = BackupRoute::Idle;
     if (backupRoute.state.load() != previousRouteState) {
         previousRouteState = backupRoute.state.load(); status = backupRoute.message();
@@ -2977,12 +2989,6 @@ void loop() {
     if (confirming && millis() - confirmAt > 10000) { confirming = connectAfterWake = false; status = ""; draw(); }
     if (ready && !busy && keyEvent) {
         auto &keys = M5Cardputer.Keyboard.keysState();
-        Serial.print("keys word='");
-        for (char c : keys.word) Serial.print(c);
-        Serial.print("' enter=");
-        Serial.print(keys.enter ? 1 : 0);
-        Serial.print(" del=");
-        Serial.println(erasePressed(keys) ? 1 : 0);
         if (scanState == ScanState::ShowList) {
             for (char c : pressedChars(keys)) {
                 if ((keys.fn && (c == 'q' || c == 'Q')) || c == '`') { scanState = ScanState::None; scanForHotspot = scanForTravel = false; status = ""; break; }

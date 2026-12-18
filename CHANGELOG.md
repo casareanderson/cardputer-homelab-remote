@@ -21,6 +21,11 @@ A code review found these. Update if you use **Phone required**.
   back the end of the new code. Backups made earlier still open with
   the old code: delete them.
 - Locking now wipes keys and free memory before it restarts.
+- Keys you type, Wi-Fi passwords included, are no longer echoed over USB.
+- Auto-lock now works during SSH too, after 30 minutes without a key press.
+- The gate's certificate end date is checked.
+- The away VPN won't start on a Wi-Fi that uses the same addresses as home, where
+  traffic could go to the wrong machine. LabLink tells you to use another network.
 
 ### Passkey gate on weak Wi-Fi
 - Wi-Fi power saving is off while LabLink talks to the gate.
