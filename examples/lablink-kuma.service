@@ -1,0 +1,11 @@
+[Unit]
+Description=Export Uptime Kuma states for LabLink (names, states and times only)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/cardputer/kuma_status.py export /path/to/uptime-kuma/data/kuma.db /var/lib/lablink/monitors.json
+TimeoutStartSec=45
+Nice=10
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ProtectHome=yes

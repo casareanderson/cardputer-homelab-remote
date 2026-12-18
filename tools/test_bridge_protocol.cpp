@@ -1,9 +1,22 @@
 #include "../src/wake/bridge_protocol.h"
 #include "../src/wake/cert_dates.h"
+#include "../src/wake/monitors.h"
 #include "../src/wake/gate_cert.h"
 #include "../src/wake/net_quality.h"
 #include <cassert>
 int main() {
+    {   // Uptime Kuma list: all or nothing
+        std::vector<monitors::Entry> list, alerts, before;
+        const std::string good = "MONITORS 1\nM 0 12 Vault\nM 1 99999 Web: photos\nA 0 12 Vault\nEND";
+        assert(monitors::parse(good, list, alerts) && list.size() == 2 && alerts.size() == 1);
+        assert(list[0].label == "Vault" && list[0].minutes == 12 && monitors::countDown(list) == 1);
+        assert(monitors::newlyDown(before, list) && !monitors::newlyDown(list, list));
+        for (size_t n = 0; n < good.size(); ++n) assert(!monitors::parse(good.substr(0, n), list, alerts) && list.empty());
+        for (const char *bad : {"M 4 1 x", "M 0 x y", "M 0 123456 y", "M 0  y", "M 0 1 ", "Z 0 1 y", "M 0 1 \x1b[2J", "",
+                                "M 0 1 1234567890123456789012345"})
+            assert(!monitors::parse(std::string("MONITORS 1\n") + bad + "\nEND", list, alerts));
+        assert(monitors::age(59) == "59m" && monitors::age(60) == "1h" && monitors::age(2880) == "2d");
+    }
     {   // certificate end dates
         using namespace certdates;
         assert(epoch(1970, 1, 1, 0, 0, 0) == 0 && epoch(2026, 12, 18, 0, 0, 0) == FLOOR);

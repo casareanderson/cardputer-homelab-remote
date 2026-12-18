@@ -1,9 +1,14 @@
 # Changelog
 
-## Next release (not released yet)
+## LabLink 2026.12.18.1
+
+The Monitors screen is not tested on a Cardputer yet.
 
 - **Wake** on the main screen is now **Machines**, since it also reboots machines
   and shows their updates. `W` still wakes your server.
+- New **Monitors** screen (`M`): what Uptime Kuma says is up or down, and the
+  recent alerts. It refreshes every minute while open and beeps when something
+  new goes down. Optional; see [SETUP.md](SETUP.md#uptime-kuma-monitors).
 
 ## LabLink 2026.12.18
 

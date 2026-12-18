@@ -39,6 +39,8 @@ What changed in each release is in [CHANGELOG.md](CHANGELOG.md).
   from home once you add a profile.
 - **Encrypted SD backups.** `K` writes `wake.vault` to the SD card; a wiped or
   replacement device restores from it with the recovery code.
+- **Monitors.** See what Uptime Kuma says is up or down, and the recent alerts,
+  over the same phone-approved login. No Kuma password on the device.
 - **Agent Chat.** One button opens the AI tools on your server (Ollama,
   Claude Code, OpenCode, Gemini, Codex, Grok and more) in the terminal, with
   no AI code or API keys on the device. See [Agent Chat](#agent-chat).
@@ -121,7 +123,7 @@ sure you have the recovery code.
 ## Using it
 
 The main screen is an icon carousel: **Machines** (wake, reboot, updates), **Wake+SSH**, **SSH**,
-**Agent Chat**, **Settings**, **Lock**. `,` and `/` move, **Enter** selects.
+**Monitors**, **Agent Chat**, **Settings**, **Lock**. `,` and `/` move, **Enter** selects.
 
 | Key | Action |
 |---|---|
@@ -129,6 +131,7 @@ The main screen is an icon carousel: **Machines** (wake, reboot, updates), **Wak
 | `A` | Wake, then SSH |
 | `S` | SSH |
 | `C` | Agent Chat |
+| `M` | Monitors (Uptime Kuma) |
 | `H` | Wi-Fi scan |
 | `K` | Encrypted SD backup |
 | `L` | Lock (restart; PIN needed) |

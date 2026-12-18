@@ -121,7 +121,7 @@ security notes: [docs/PASSKEY-GATE.md](docs/PASSKEY-GATE.md).
 
 ## Controls
 
-The main screen is an icon carousel: Machines, Wake+SSH, SSH, Settings, Lock.
+The main screen is an icon carousel: Machines, Wake+SSH, SSH, Monitors, Settings, Lock.
 `,` and `/` move, ENTER selects. Shortcuts: `W` wake, `A` wake then SSH,
 `S` SSH (was `T`), `H` Wi-Fi scan, `R` rotate, `L` lock, `K` SD backup.
 Wi-Fi is under Settings.
@@ -199,6 +199,32 @@ It is new and lightly tested: keep another way into your servers.
   only with an update copy on your gate.
 - On the router, limit the device to the hosts and ports it needs (the gate and
   SSH).
+
+## Uptime Kuma monitors
+
+Optional. Shows your [Uptime Kuma](https://github.com/louislam/uptime-kuma)
+checks on the Cardputer (`M`). Kuma (using its default SQLite database) must run
+on the helper machine.
+
+Kuma's database also holds your notification passwords, so the helper account
+never reads it. A root timer copies only names, states and times to a small file:
+
+1. Install `tools/kuma_status.py` next to `wake_helper.py`, owned by root.
+2. Make an output folder the helper account can read but not write:
+   ```sh
+   install -d -o root -g YOUR-HELPER-GROUP -m 750 /var/lib/lablink
+   ```
+3. Copy `examples/lablink-kuma.service` and `.timer` to `/etc/systemd/system/`,
+   set the path to your `kuma.db`, then:
+   ```sh
+   systemctl daemon-reload && systemctl enable --now lablink-kuma.timer
+   ```
+4. Add `WAKE_MONITORS_FILE=/var/lib/lablink/monitors.json` to
+   `/etc/cardputer-wake.env`. The wrapper in
+   `examples/helper-command.sh` passes the request on as it is.
+
+If the export or Kuma itself stops for 5 minutes, LabLink says so instead of
+showing old results as "up".
 
 ## Firmware updates
 

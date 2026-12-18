@@ -9,6 +9,8 @@ HOST = os.environ.get("WAKE_TARGET_HOST", "192.0.2.20")
 TARGET_MAC = os.environ.get("WAKE_TARGET_MAC", "02:00:00:00:00:20")
 BROADCAST = os.environ.get("WAKE_BROADCAST", "192.0.2.255")
 GATEWAY = os.environ.get("WAKE_GATEWAY", "192.0.2.1")
+# Optional: the file written by kuma_status.py, for LabLink's Monitors screen.
+MONITORS_FILE = os.environ.get("WAKE_MONITORS_FILE", "")
 
 
 def reachable(ip, ports):
@@ -41,7 +43,16 @@ def main(args=None):
         print("Usage: wake_helper.py [--manual]", file=sys.stderr)
         return 1
     manual = args == ["--manual"]
-    if manual and os.environ.get("SSH_ORIGINAL_COMMAND") != "wake-homelab":
+    command = os.environ.get("SSH_ORIGINAL_COMMAND")
+    if manual and command == "monitors":
+        if not MONITORS_FILE:
+            code, text = 1, "KUMA_NOT_SET_UP"
+        else:
+            import kuma_status
+            code, text = kuma_status.reply(MONITORS_FILE)
+        print(text, file=sys.stderr if code else sys.stdout)
+        return code
+    if manual and command != "wake-homelab":
         print("Only wake-homelab is permitted", file=sys.stderr)
         return 1
     # Automatic timer keeps the original three checks, twenty seconds apart.

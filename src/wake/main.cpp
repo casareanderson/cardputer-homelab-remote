@@ -14,6 +14,7 @@
 #include <mbedtls/base64.h>
 #include <freertos/queue.h>
 #include <esp_heap_caps.h>
+#include "monitors.h"
 #include "device_log.h"
 #include "terminal_screen.h"
 #include "credential_vault.h"
@@ -280,7 +281,7 @@ struct Result { char message[96]; bool accepted; bool probe; };
 // Jobs for the wake helper (one at a time, guarded by `busy`): wake a
 // machine, fetch its allowlist, or reboot a Proxmox VM. The device only sends
 // names; MACs, VM IDs and the Proxmox token stay on the helper host.
-enum class HelperJob : uint8_t { Wake, List, Reboot, Status };
+enum class HelperJob : uint8_t { Wake, List, Reboot, Status, Monitors };
 static HelperJob helperJob = HelperJob::Wake;
 static String helperTarget, helperLabel;   // empty target: the default machine ("wake-homelab")
 static String helperListReply;             // raw "list" output, read after the result arrives
@@ -290,6 +291,10 @@ static std::vector<Target> targets;        // the helper's allowlist; RAM only, 
 struct BoxStatus { String name, label, pending, security, days; bool rebootable, rebootNeeded; };
 static std::vector<BoxStatus> boxes;       // RAM only
 static uint32_t boxesAt = 0;               // millis() when fetched
+// Uptime Kuma, from "monitors". RAM only.
+static std::vector<monitors::Entry> kuma, kumaAlerts;
+static uint32_t kumaAt = 0, kumaTried = 0; // millis() of the last good answer, and of the last try
+static constexpr uint32_t KUMA_REFRESH_MS = 60000;
 
 static bool digitsOrDash(const String &v) {
     if (v == "-") return true;
@@ -1743,6 +1748,7 @@ static void wakeTask(void *) {
         channel = ssh_channel_new(session);
         String command = helperJob == HelperJob::List ? String("list") :
             helperJob == HelperJob::Status ? String("status") :
+            helperJob == HelperJob::Monitors ? String("monitors") :
             helperJob == HelperJob::Reboot ? "reboot " + helperTarget :
             helperTarget.isEmpty() ? String("wake-homelab") : "wake " + helperTarget;
         if (!channel || ssh_channel_open_session(channel) != SSH_OK ||
@@ -1755,7 +1761,7 @@ static void wakeTask(void *) {
         uint32_t started = millis();
         const uint32_t limit = helperJob == HelperJob::Status ? 30000 : 15000;   // status asks several hosts
         char buffer[128];
-        char response[1536] = {};
+        std::vector<char> response(4096, 0);   // heap: the task's stack is for SSH
         char errText[96] = {};
         size_t used = 0, errUsed = 0;
         bool readFailed = false, overflow = false;
@@ -1766,8 +1772,8 @@ static void wakeTask(void *) {
                 if (n == SSH_ERROR) readFailed = true;
                 if (n > 0) received = true;
                 if (stream == 0 && n > 0) {
-                    if (used + n >= sizeof(response)) overflow = true;
-                    else { memcpy(response + used, buffer, n); used += n; }
+                    if (used + n >= response.size()) overflow = true;
+                    else { memcpy(response.data() + used, buffer, n); used += n; }
                 }
                 if (stream == 1 && n > 0) {
                     size_t k = std::min(size_t(n), sizeof(errText) - 1 - errUsed);
@@ -1778,7 +1784,7 @@ static void wakeTask(void *) {
             if (readFailed || (!received && ssh_channel_is_eof(channel))) break;
             vTaskDelay(pdMS_TO_TICKS(20));
         }
-        String reply(response);
+        String reply(response.data());
         reply.trim();
         uint32_t exitCode = UINT32_MAX;
         char *exitSignal = nullptr;
@@ -1799,11 +1805,15 @@ static void wakeTask(void *) {
         String err(errText); err.trim();
         if (err.indexOf('\n') >= 0) err = err.substring(0, err.indexOf('\n'));
         const char *what = helperJob == HelperJob::List ? "list" : helperJob == HelperJob::Status ? "status" :
+                           helperJob == HelperJob::Monitors ? "monitors" :
                            helperJob == HelperJob::Reboot ? "reboot" : "wake";
         if (readFailed) message = String("SSH interrupted; ") + what + " unconfirmed";
         else if (!ssh_channel_is_eof(channel)) message = String("Helper timed out; ") + what + " unconfirmed";
         else if (!successfulExit) {
             if (err.startsWith("Only wake-homelab is permitted")) message = helperName + " helper needs updating";
+            else if (err == "KUMA_NOT_SET_UP") message = "Kuma isn't set up on " + helperName;
+            else if (err == "KUMA_SILENT") message = "Kuma has stopped checking";
+            else if (err.startsWith("KUMA_")) message = "Kuma status is out of date";
             else if (err == "UNKNOWN_TARGET") message = "Not on " + helperName + "'s list; refresh";
             else if (err.startsWith("CONFIG_ERROR")) message = helperName + " targets.json is invalid";
             else if (err == "NOT_RUNNING") message = helperLabel + " is not running";
@@ -1815,6 +1825,7 @@ static void wakeTask(void *) {
         else if (overflow) message = String("Reply too long; ") + what + " unconfirmed";
         else if (helperJob == HelperJob::List && reply.startsWith("LIST 1")) { helperListReply = reply; message = "List received"; result.accepted = true; }
         else if (helperJob == HelperJob::Status && reply.startsWith("STATUS 1")) { helperListReply = reply; message = "Status received"; result.accepted = true; }
+        else if (helperJob == HelperJob::Monitors && reply.startsWith("MONITORS 1")) { helperListReply = reply; message = "Monitors received"; result.accepted = true; }
         else if (helperJob == HelperJob::Reboot && reply == "REBOOT_SENT") { message = "Reboot sent to " + helperLabel; result.accepted = true; }
         else if (helperJob == HelperJob::Wake && reply == "WAKE_SENT") { message = "Wake packet sent by " + helperName; result.accepted = true; }
         else if (helperJob == HelperJob::Wake && reply == "ALREADY_AWAKE") { message = helperLabel + " is already reachable"; result.accepted = true; }
@@ -1839,7 +1850,7 @@ static void watchdogProbeTask(void *) {
 // ============================================================================
 // Menu UI (Bruce-style lists: ;/. move, ENTER open, ` or DEL back)
 // ============================================================================
-enum class Screen { Main, Wifi, WifiStatus, NetDetail, Settings, Connections, Display, Security, About, Machines, Updates, Log, WifiMore };
+enum class Screen { Main, Wifi, WifiStatus, NetDetail, Settings, Connections, Display, Security, About, Machines, Updates, Log, WifiMore, Monitors, Alerts };
 static Screen screen = Screen::Main;
 // Phone required and not approved: everything but Wi-Fi settings is covered.
 static bool gateLockScreen() {
@@ -1852,7 +1863,7 @@ struct MenuItem {
     std::function<void()> action;
     int rssi = 0;   // draws signal bars when set
 };
-static int menuSelection[13] = {}, menuTop[13] = {};
+static int menuSelection[15] = {}, menuTop[15] = {};
 static int logScroll = 0;   // Log screen: lines scrolled up from the newest
 static bool fieldEditing = false, fieldNumeric = false;
 static String fieldKey, fieldLabel, fieldInput;
@@ -1942,6 +1953,8 @@ static const char *screenTitle(Screen s) {
     case Screen::Log: return "Log";
     case Screen::Machines: return "Machines";
     case Screen::Updates: return "Updates";
+    case Screen::Monitors: return "Monitors";
+    case Screen::Alerts: return "Recent alerts";
     }
     return APP_NAME;
 }
@@ -1950,6 +1963,7 @@ static Screen parentOf(Screen s) {
     case Screen::WifiStatus: case Screen::Log: return Screen::WifiMore;
     case Screen::NetDetail: case Screen::WifiMore: return Screen::Wifi;
     case Screen::Updates: return Screen::Machines;
+    case Screen::Alerts: return Screen::Monitors;
     case Screen::Wifi:
     case Screen::Connections: case Screen::Display: case Screen::Security: case Screen::About: return Screen::Settings;
     default: return Screen::Main;
@@ -2033,7 +2047,7 @@ static void startHelperJob(HelperJob job, const Target *t) {
     if (gateNeedsApproval()) return;
     helperJob = job; helperTarget = t ? t->name : String(); helperLabel = t ? t->label : serverName;
     connectAfterWake = false;
-    if (job == HelperJob::List || job == HelperJob::Status) { launchHelper(); return; }
+    if (job == HelperJob::List || job == HelperJob::Status || job == HelperJob::Monitors) { launchHelper(); return; }
     confirming = true; confirmAt = millis();
     status = job == HelperJob::Reboot ? "Reboot " + helperLabel + "? Y = yes" : "Wake " + helperLabel + "? ENTER";
 }
@@ -2041,6 +2055,27 @@ static void startHelperJob(HelperJob job, const Target *t) {
 static void openUpdates() {
     screen = Screen::Updates;
     if (boxes.empty() && !busy && !watchdogSelected) startHelperJob(HelperJob::Status, nullptr);
+}
+
+static void askKuma() {
+    kumaTried = millis();
+    startHelperJob(HelperJob::Monitors, nullptr);
+}
+static void openMonitors() {
+    screen = Screen::Monitors;
+    if (!busy && (!kumaAt || millis() - kumaAt > KUMA_REFRESH_MS)) askKuma();
+}
+// While Monitors is open it refreshes itself, but never asks the phone by itself.
+static bool kumaRefreshDue() {
+    return (screen == Screen::Monitors || screen == Screen::Alerts) && kumaAt && !busy && !confirming &&
+        !watchdogSelected && terminalMode == TerminalMode::Off && scanState == ScanState::None &&
+        WiFi.status() == WL_CONNECTED && (gateAccess.active() || (!gateRequired && !privateKey.isEmpty())) &&
+        backupRoute.usable(vpnWanted(), atHome()) && millis() - kumaTried > KUMA_REFRESH_MS;
+}
+static String kumaSummary() {
+    if (!kumaAt) return "Uptime Kuma (M)";
+    const int down = monitors::countDown(kuma);
+    return down ? String(down) + " DOWN of " + String(kuma.size()) : String(kuma.size()) + " checks, none down";
 }
 
 static String boxValue(const BoxStatus &b) {
@@ -2172,10 +2207,31 @@ static std::vector<MenuItem> buildMenu() {
         m.push_back({"Machines", "Wake, reboot, updates", [] { openMachines(); }});
         m.push_back({"Wake+SSH", "Wake, wait, then SSH (A)", [] { startWake(true); }});
         m.push_back({"SSH", "Terminal to " + serverName + " (S)", [] { startSsh(); }});
+        m.push_back({"Monitors", kumaSummary(), [] { openMonitors(); }});
         m.push_back({"Agent Chat", "AI tools on " + serverName + " (C)", [] { startAgentChat(); }});
         m.push_back({"Settings", online ? "Wi-Fi: " + WiFi.SSID() : String("Wi-Fi offline"), [] { screen = Screen::Settings; }});
         if (vault.unlocked) m.push_back({"Lock", "Restart; PIN needed (L)", [] {
             status = "Locking; PIN needed"; draw(); delay(100); secureRestart(); }});
+        break;
+    case Screen::Monitors:
+        // The helper sends what's down first.
+        for (auto &k : kuma) {
+            const String age = monitors::age(k.minutes).c_str(), name = k.label.c_str();
+            const String word = k.state == monitors::Down ? "DOWN " + age : k.state == monitors::Up ? String("up") :
+                k.state == monitors::Pending ? String("checking") : String("maintenance");
+            m.push_back({name, word, [name, word, age, up = k.state == monitors::Up] {
+                status = name + ": " + (up ? "up for " + age : word); }});
+        }
+        if (kumaAt) m.push_back({"Recent alerts", String(kumaAlerts.size()), [] {
+            menuSelection[int(Screen::Alerts)] = 0; screen = Screen::Alerts; }});
+        m.push_back({"Refresh", kumaAt ? String((millis() - kumaAt) / 60000) + " min ago" : String("ask Kuma"), [] { askKuma(); }});
+        break;
+    case Screen::Alerts:
+        for (auto &k : kumaAlerts) {
+            const String name = k.label.c_str(), what = String(k.state == monitors::Down ? "DOWN " : "up ") + monitors::age(k.minutes).c_str() + " ago";
+            m.push_back({name, what, [name, what] { status = name + ": " + what; }});
+        }
+        if (kumaAlerts.empty()) m.push_back({"Nothing in 30 days", "", [] {}});
         break;
     case Screen::Updates:
         for (size_t i = 0; i < boxes.size(); ++i) {
@@ -2444,8 +2500,8 @@ static void statusFooter(const char *hint) {
 }
 
 // ---- Carousel icons (simple vector drawings, scale with r) --------------------
-enum class Icon { Wake, WakeSsh, Ssh, Agent, Settings, Lock };
-static const Icon CAROUSEL_ICON[] = {Icon::Wake, Icon::WakeSsh, Icon::Ssh, Icon::Agent, Icon::Settings, Icon::Lock};
+enum class Icon { Wake, WakeSsh, Ssh, Monitors, Agent, Settings, Lock };
+static const Icon CAROUSEL_ICON[] = {Icon::Wake, Icon::WakeSsh, Icon::Ssh, Icon::Monitors, Icon::Agent, Icon::Settings, Icon::Lock};
 
 static void drawPower(int cx, int cy, int r, uint16_t c) {
     auto &d = M5Cardputer.Display;
@@ -2475,6 +2531,12 @@ static void drawIcon(Icon icon, int cx, int cy, int r, uint16_t c) {
         d.fillTriangle(px, py - s, px + s, py, px, py + s, c);
         d.fillTriangle(px, py - s + t * 2, px + s - t * 2, py, px, py + s - t * 2, ui::BG);
         d.fillRect(px + s + 2, py + s - t, s, t, c);
+        break;
+    }
+    case Icon::Monitors: {   // heartbeat line
+        const float xs[] = {-1, -0.45f, -0.2f, 0.15f, 0.4f, 1}, ys[] = {0.1f, 0.1f, -0.8f, 0.8f, 0.1f, 0.1f};
+        for (int k = 0; k < 5; ++k)
+            d.drawWideLine(cx + xs[k] * r, cy + ys[k] * r, cx + xs[k + 1] * r, cy + ys[k + 1] * r, r / 12 + 1, c);
         break;
     }
     case Icon::Agent: {   // speech bubble with three dots
@@ -2680,6 +2742,7 @@ static void menuKeys(const Keyboard_Class::KeysState &keys) {
         case 'a': case 'A': startWake(true); return;
         case 's': case 'S': startSsh(); return;
         case 'c': case 'C': startAgentChat(); return;
+        case 'm': case 'M': openMonitors(); return;
         case 'h': case 'H': startScan(); return;
         case 'r': case 'R': toggleRotation(); return;
         case 'k': case 'K': if (vault.unlocked) status = backupVaultToSd() ? "Encrypted SD backup saved" : "Backup failed; check SD card"; return;
@@ -2894,6 +2957,14 @@ void loop() {
                 status = String(pending) + " with updates, " + String(reboots) + " need reboot";
             } else if (result.accepted) status = "Status unreadable";
             helperListReply = "";
+        } else if (helperJob == HelperJob::Monitors) {
+            std::vector<monitors::Entry> list, alerts;
+            if (result.accepted && monitors::parse(helperListReply.c_str(), list, alerts)) {
+                const bool beep = kumaAt && monitors::newlyDown(kuma, list);
+                kuma = list; kumaAlerts = alerts; kumaAt = millis(); status = kumaSummary();
+                if (beep) { M5Cardputer.Speaker.tone(1760, 180); screenAsleep = false; M5Cardputer.Display.setBrightness(BRIGHTNESS[brightnessLevel]); }
+            } else if (result.accepted) status = "Monitor list unreadable";
+            helperListReply = "";
         }
         if (connectAfterWake && result.accepted) {
             waitingForSsh = busy = true;
@@ -2984,6 +3055,7 @@ void loop() {
         Log.printf("vpn: state %s\n", status.c_str()); draw();
     }
     if (connected != wasConnected) { wasConnected = connected; draw(); }
+    if (kumaRefreshDue()) { askKuma(); draw(); }
     static uint32_t logDraw = 0;   // the Log screen updates itself
     if ((screen == Screen::Log || screen == Screen::WifiStatus) && scanState == ScanState::None && !busy && terminalMode == TerminalMode::Off && millis() - logDraw > 1000) { logDraw = millis(); draw(); }
     if (confirming && millis() - confirmAt > 10000) { confirming = connectAfterWake = false; status = ""; draw(); }
