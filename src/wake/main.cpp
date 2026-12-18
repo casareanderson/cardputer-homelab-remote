@@ -70,7 +70,7 @@ static String terminalRoute = "auto", jumpUser = "cardputer-jump";
 // helper that sends the wake packet and relays the jump. Set in the config.
 static String serverName = "Server", helperName = "Helper";
 static constexpr const char *APP_NAME = "LabLink";
-static constexpr const char *APP_VERSION = "2026.12.18";
+static constexpr const char *APP_VERSION = "2026.12.18.1";
 static unsigned int terminalPort = 22;
 static uint8_t terminalFontSize = 1;
 static std::atomic<unsigned int> terminalDimensions{40u << 16 | 13u};
@@ -2169,7 +2169,7 @@ static std::vector<MenuItem> buildMenu() {
     switch (screen) {
     case Screen::Main:
         // Order must match CAROUSEL_ICON below.
-        m.push_back({"Wake", "Pick a machine; W wakes " + serverName, [] { openMachines(); }});
+        m.push_back({"Machines", "Wake, reboot, updates", [] { openMachines(); }});
         m.push_back({"Wake+SSH", "Wake, wait, then SSH (A)", [] { startWake(true); }});
         m.push_back({"SSH", "Terminal to " + serverName + " (S)", [] { startSsh(); }});
         m.push_back({"Agent Chat", "AI tools on " + serverName + " (C)", [] { startAgentChat(); }});

@@ -121,7 +121,7 @@ security notes: [docs/PASSKEY-GATE.md](docs/PASSKEY-GATE.md).
 
 ## Controls
 
-The main screen is an icon carousel: Wake, Wake+SSH, SSH, Settings, Lock.
+The main screen is an icon carousel: Machines, Wake+SSH, SSH, Settings, Lock.
 `,` and `/` move, ENTER selects. Shortcuts: `W` wake, `A` wake then SSH,
 `S` SSH (was `T`), `H` Wi-Fi scan, `R` rotate, `L` lock, `K` SD backup.
 Wi-Fi is under Settings.

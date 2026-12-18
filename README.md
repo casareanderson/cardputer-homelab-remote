@@ -120,7 +120,7 @@ sure you have the recovery code.
 
 ## Using it
 
-The main screen is an icon carousel: **Wake**, **Wake+SSH**, **SSH**,
+The main screen is an icon carousel: **Machines** (wake, reboot, updates), **Wake+SSH**, **SSH**,
 **Agent Chat**, **Settings**, **Lock**. `,` and `/` move, **Enter** selects.
 
 | Key | Action |

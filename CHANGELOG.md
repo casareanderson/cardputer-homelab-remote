@@ -1,5 +1,10 @@
 # Changelog
 
+## Next release (not released yet)
+
+- **Wake** on the main screen is now **Machines**, since it also reboots machines
+  and shows their updates. `W` still wakes your server.
+
 ## LabLink 2026.12.18
 
 The security fixes are not tested on a Cardputer yet.
