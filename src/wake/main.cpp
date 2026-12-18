@@ -70,7 +70,7 @@ static String terminalRoute = "auto", jumpUser = "cardputer-jump";
 // helper that sends the wake packet and relays the jump. Set in the config.
 static String serverName = "Server", helperName = "Helper";
 static constexpr const char *APP_NAME = "LabLink";
-static constexpr const char *APP_VERSION = "2026.12.17.3";
+static constexpr const char *APP_VERSION = "2026.12.18";
 static unsigned int terminalPort = 22;
 static uint8_t terminalFontSize = 1;
 static std::atomic<unsigned int> terminalDimensions{40u << 16 | 13u};
@@ -1270,7 +1270,7 @@ static void vaultKeys(const Keyboard_Class::KeysState &keys) {
             status = "Vault not verified; SD files kept"; return;
         }
         clearPassword(recoveryCode);
-        if (changingPin) { changingPin = false; vaultMode = VaultMode::Off; status = "PIN changed"; return; }
+        if (changingPin) { changingPin = false; vaultMode = VaultMode::Off; status = "PIN changed. Now: New recovery code"; return; }
         bool removed = !vaultFromSdPlaintext || removePlainSdFiles();
         vaultFromSdPlaintext = false;
         vaultFinished();

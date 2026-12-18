@@ -60,6 +60,13 @@ This means someone who has the device can read the flash and try every PIN
 offline; the 10-try limit only applies on the device itself. An 8-12 digit PIN
 does not survive that.
 
+Use a random 12-digit PIN. When you move from a shorter one, use **Change PIN**
+first and **New recovery code** second, in that order. Flash can keep traces of
+replaced data, such as the old PIN's key slot, until it is reused: the new code
+changes the encryption key, so the old slot no longer opens the current vault.
+Deleted SSH keys can linger the same way, so also take their public keys out of
+`authorized_keys` on your servers.
+
 So treat every key stored on the device as revocable (with the passkey gate
 and "Remove old keys", there are no SSH keys on the device to steal):
 

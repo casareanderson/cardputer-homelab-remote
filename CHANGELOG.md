@@ -1,9 +1,8 @@
 # Changelog
 
-## LabLink 2026.12.18 (not released yet)
+## LabLink 2026.12.18
 
-Test builds show version 2026.12.17.x. The security fixes are not tested on a
-Cardputer yet.
+The security fixes are not tested on a Cardputer yet.
 
 ### Security
 A code review found these. Update if you use **Phone required**.
@@ -24,6 +23,9 @@ A code review found these. Update if you use **Phone required**.
 - Keys you type, Wi-Fi passwords included, are no longer echoed over USB.
 - Auto-lock now works during SSH too, after 30 minutes without a key press.
 - The gate's certificate end date is checked.
+- After **Change PIN**, LabLink tells you to make a **New recovery code**. Traces
+  of the old PIN's key slot can stay in flash, and only a new code changes the
+  encryption key they would open.
 - The away VPN won't start on a Wi-Fi that uses the same addresses as home, where
   traffic could go to the wrong machine. LabLink tells you to use another network.
 
