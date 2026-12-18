@@ -2031,7 +2031,8 @@ static String updateValue() {
         uint32_t t = updates.total.load();
         return t ? String(uint32_t(uint64_t(updates.done.load()) * 100 / t)) + "%" : String("...");
     }
-    case updater::State::Available: return "get v" + updates.manifest.version;
+    case updater::State::Available:
+        return updates.manifest.version + " " + String(update_util::formatSize(updates.manifest.size).c_str());
     case updater::State::Saved: return "open Launcher";
     case updater::State::UpToDate: return "up to date";
     case updater::State::Failed: return "failed; retry";
