@@ -71,7 +71,7 @@ static String terminalRoute = "auto", jumpUser = "cardputer-jump";
 // helper that sends the wake packet and relays the jump. Set in the config.
 static String serverName = "Server", helperName = "Helper";
 static constexpr const char *APP_NAME = "LabLink";
-static constexpr const char *APP_VERSION = "2026.12.18.2";
+static constexpr const char *APP_VERSION = "2026.12.18.3";
 static unsigned int terminalPort = 22;
 static uint8_t terminalFontSize = 1;
 static std::atomic<unsigned int> terminalDimensions{40u << 16 | 13u};
@@ -1455,6 +1455,29 @@ static void terminalNote(const char *text) {
     xQueueSend(terminalRx, &output, pdMS_TO_TICKS(50));
 }
 
+// Host, user and timeout for one SSH connection.
+static bool prepareSsh(ssh_session session, const String &to, const String &as, unsigned int onPort) {
+    long timeout = 10;
+    return session && ssh_options_set(session, SSH_OPTIONS_HOST, to.c_str()) == SSH_OK &&
+        ssh_options_set(session, SSH_OPTIONS_USER, as.c_str()) == SSH_OK &&
+        ssh_options_set(session, SSH_OPTIONS_HOSTKEYS, "ssh-ed25519") == SSH_OK &&
+        ssh_options_set(session, SSH_OPTIONS_PORT, &onPort) == SSH_OK &&
+        ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeout) == SSH_OK;
+}
+// Connect, with one fresh try if it fails: nothing has been sent to the server
+// yet, so trying again can't run a command twice. The host key is checked by
+// the caller after this.
+static bool connectSsh(ssh_session &session, const String &to, const String &as, unsigned int onPort, const std::atomic<bool> *stop = nullptr) {
+    for (int attempt = 1; ; ++attempt) {
+        if (ssh_connect(session) == SSH_OK) return true;
+        Log.printf("ssh connect %s:%u try %d failed (signal %d dBm): %s\n", to.c_str(), onPort, attempt, WiFi.RSSI(), ssh_get_error(session));
+        if (attempt == 2 || (stop && stop->load()) || WiFi.status() != WL_CONNECTED) return false;
+        ssh_free(session); session = ssh_new();
+        if (!prepareSsh(session, to, as, onPort)) return false;
+    }
+}
+static bool weakWifi() { return WiFi.status() == WL_CONNECTED && WiFi.RSSI() < -72; }
+
 static void terminalTask(void *) {
     ssh_session session = ssh_new();
     ssh_channel channel = nullptr;
@@ -1464,12 +1487,8 @@ static void terminalTask(void *) {
     String bridgeMessage;
     do {
         if (!session) { message = "Not enough memory for SSH"; break; }
-        long timeout = 10;
-        if (ssh_options_set(session, SSH_OPTIONS_HOST, terminalActiveHost.c_str()) != SSH_OK ||
-            ssh_options_set(session, SSH_OPTIONS_USER, sessionUser.c_str()) != SSH_OK ||
-            ssh_options_set(session, SSH_OPTIONS_HOSTKEYS, "ssh-ed25519") != SSH_OK ||
-            ssh_options_set(session, SSH_OPTIONS_PORT, &terminalPort) != SSH_OK ||
-            ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeout) != SSH_OK) break;
+        WifiAwake awake;   // modem sleep drops SSH packets on weak Wi-Fi
+        if (!prepareSsh(session, terminalActiveHost, sessionUser, terminalPort)) break;
         if (terminalStop.load()) break;
         if (watchdogSelected) {
             auto tunnel = watchdogClient.request(watchdogActiveHost, "SSH_G4", true);
@@ -1491,9 +1510,10 @@ static void terminalTask(void *) {
                 if (ssh_options_set(session, SSH_OPTIONS_FD, &bridgeFd) != SSH_OK) break;
             }
         }
-        if (ssh_connect(session) != SSH_OK) {
-            Log.printf("ssh connect %s:%u failed: %s\n", terminalActiveHost.c_str(), terminalPort, ssh_get_error(session));
-            message = "Connection failed; check VPN/LAN route"; break;
+        // A tunnel's socket can't be reused, so only a direct connection gets the second try.
+        if (bridgeFd >= 0 ? ssh_connect(session) != SSH_OK : !connectSsh(session, terminalActiveHost, sessionUser, terminalPort, &terminalStop)) {
+            if (bridgeFd >= 0) Log.printf("ssh connect via tunnel failed: %s\n", ssh_get_error(session));
+            message = weakWifi() ? "Weak Wi-Fi; move closer and retry" : "Connection failed; check VPN/LAN route"; break;
         }
         connected = true;
         if (!pinned(session, terminalPin)) { message = "Host key mismatch; login blocked"; break; }
@@ -1732,15 +1752,10 @@ static void wakeTask(void *) {
     bool connected = false;
     do {
         if (!session) { message = "Not enough memory for SSH"; break; }
-        long timeout = 10;
-        if (ssh_options_set(session, SSH_OPTIONS_HOST, activeHost.c_str()) != SSH_OK ||
-            ssh_options_set(session, SSH_OPTIONS_USER, user.c_str()) != SSH_OK ||
-            ssh_options_set(session, SSH_OPTIONS_HOSTKEYS, "ssh-ed25519") != SSH_OK ||
-            ssh_options_set(session, SSH_OPTIONS_PORT, &port) != SSH_OK ||
-            ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeout) != SSH_OK) break;
-        if (ssh_connect(session) != SSH_OK) {
-            Log.printf("ssh connect %s:%u failed: %s\n", activeHost.c_str(), port, ssh_get_error(session));
-            message = "SSH connection failed; check route"; break;
+        WifiAwake awake;   // modem sleep drops SSH packets on weak Wi-Fi
+        if (!prepareSsh(session, activeHost, user, port)) break;
+        if (!connectSsh(session, activeHost, user, port)) {
+            message = weakWifi() ? "Weak Wi-Fi; move closer and retry" : "SSH connection failed; check route"; break;
         }
         connected = true;
         if (!pinned(session, fingerprint)) { message = "Host key mismatch; wake blocked"; break; }

@@ -1,8 +1,15 @@
 # Changelog
 
-## LabLink 2026.12.18.2
+## LabLink 2026.12.18.3
 
-The Monitors screen is not tested on a Cardputer yet.
+The fix is not tested on a Cardputer yet.
+
+- **Wake, SSH and Monitors cope better with weak Wi-Fi.** LabLink now keeps the
+  Wi-Fi radio awake while it talks to your machines and tries a failed connection
+  once more. If the signal is the problem, it says "Weak Wi-Fi" instead of
+  "check route". An open SSH session uses a little more battery.
+
+## LabLink 2026.12.18.2
 
 - **Wake** on the main screen is now **Machines**, since it also reboots machines
   and shows their updates. `W` still wakes your server.
