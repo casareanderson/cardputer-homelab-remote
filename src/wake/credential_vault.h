@@ -18,7 +18,8 @@
 // every write). The data key is stored twice, each copy wrapped with AES-GCM:
 //   "pin"  - key derived from a 6-12 digit PIN (PBKDF2-SHA256)
 //   "rec"  - key derived from a random 160-bit recovery code shown once as a QR
-// NVS namespace "cp-vault" holds: data, pin, rec, fails.
+// NVS namespace "cp-vault" holds: data, pin, rec, fails, and "next" while a new
+// recovery code is being stored (see newRecovery).
 // After maxPinFailures wrong PINs the "pin" slot is erased; the recovery code
 // then restores access and a new PIN is chosen. The attempt counter is written
 // before each try so cutting power does not reset it.
@@ -79,15 +80,19 @@ public:
         if (!nvsRead("pin", slot) || slot.size() != slotSize) return PinResult::LockedOut;
         if (!nvsRead("data", data) || !nvsRead("rec", rec) || rec.size() != slotSize) return PinResult::Error;
         uint8_t fails = failures();
-        if (fails >= maxPinFailures) { nvsRemove("pin"); return PinResult::LockedOut; }
+        if (fails >= maxPinFailures) { erasePinSlots(); return PinResult::LockedOut; }
         setFailures(fails + 1);
-        if (!unwrap(pin, "CPV2PIN_", slot.data(), key) || !decryptV2(data, doc)) {
+        std::vector<uint8_t> next;
+        const bool hasNext = nvsRead("next", next) && next.size() == 2 * slotSize;
+        if (!(unwrap(pin, "CPV2PIN_", slot.data(), key) && decryptV2(data, doc)) &&
+            !(hasNext && unwrap(pin, "CPV2PIN_", next.data() + slotSize, key) && decryptV2(data, doc))) {
             lock();
-            if (fails + 1 >= maxPinFailures) nvsRemove("pin");
+            if (fails + 1 >= maxPinFailures) erasePinSlots();
             return fails + 1 >= maxPinFailures ? PinResult::LockedOut : PinResult::Wrong;
         }
         setFailures(0);
         memcpy(recSlot, rec.data(), slotSize); hasRecSlot = true;
+        if (hasNext) finishNext(pin, "CPV2PIN_", next, slotSize, true);
         pinCommitted = true; unlocked = true;
         return PinResult::Ok;
     }
@@ -96,8 +101,13 @@ public:
         lock();
         std::vector<uint8_t> data, rec;
         if (!nvsRead("data", data) || !nvsRead("rec", rec) || rec.size() != slotSize) return false;
-        if (!unwrap(normalizeCode(code), "CPV2REC_", rec.data(), key) || !decryptV2(data, doc)) { lock(); return false; }
+        const String secret = normalizeCode(code);
+        std::vector<uint8_t> next;
+        const bool hasNext = nvsRead("next", next) && next.size() == 2 * slotSize;
+        if (!(unwrap(secret, "CPV2REC_", rec.data(), key) && decryptV2(data, doc)) &&
+            !(hasNext && unwrap(secret, "CPV2REC_", next.data(), key) && decryptV2(data, doc))) { lock(); return false; }
         memcpy(recSlot, rec.data(), slotSize); hasRecSlot = true;
+        if (hasNext) finishNext(secret, "CPV2REC_", next, 0, false);
         pinCommitted = false; unlocked = true;
         return true;
     }
@@ -145,7 +155,7 @@ public:
         if (!wrap(pin, "CPV2PIN_", pinIterations, key, slot)) return false;
         if (!nvsWrite("rec", recSlot, slotSize) || !save(doc)) return false;
         bool ok = nvsWrite("pin", slot, slotSize);
-        if (ok) { setFailures(0); pinCommitted = true; }
+        if (ok) { setFailures(0); pinCommitted = true; nvsRemove("next"); }
         return ok;
     }
 
@@ -162,15 +172,35 @@ public:
         if (ok) setFailures(0);
         return ok;
     }
-    // Replace the recovery code (old code and old SD backups stop working).
-    bool newRecovery(String &code) {
-        if (!unlocked) return false;
-        uint8_t raw[recoveryBytes], slot[slotSize];
+    // Replace the recovery code AND the data key, so the old code can't open this
+    // vault or any later backup. Backups made earlier keep their old key: they
+    // still open with the old code and must be deleted.
+    // Order: "next" (both new slots), data, pin, rec, remove "next". Cut the power
+    // at any point and the PIN still unlocks; finishNext() completes the change.
+    bool newRecovery(const String &pin, const JsonDocument &doc, String &code) {
+        if (!unlocked || !checkPin(pin)) return false;
+        uint8_t raw[recoveryBytes], oldKey[32], next[2 * slotSize];
+        memcpy(oldKey, key, sizeof(key));
         esp_fill_random(raw, sizeof(raw));
         code = base32(raw, sizeof(raw));
         mbedtls_platform_zeroize(raw, sizeof(raw));
-        if (!wrap(code, "CPV2REC_", recoveryIterations, key, slot) || !nvsWrite("rec", slot, slotSize)) return false;
-        memcpy(recSlot, slot, slotSize); hasRecSlot = true;
+        esp_fill_random(key, sizeof(key));
+        bool ok = wrap(code, "CPV2REC_", recoveryIterations, key, next) &&
+            wrap(pin, "CPV2PIN_", pinIterations, key, next + slotSize) &&
+            nvsWrite("next", next, sizeof(next));
+        if (!ok || !save(doc)) {
+            // Keep whichever key opens what is stored now.
+            std::vector<uint8_t> data; JsonDocument check;
+            if (!(nvsRead("data", data) && decryptV2(data, check))) {
+                memcpy(key, oldKey, sizeof(key)); nvsRemove("next");
+                mbedtls_platform_zeroize(oldKey, sizeof(oldKey));
+                code = ""; return false;
+            }
+        }
+        mbedtls_platform_zeroize(oldKey, sizeof(oldKey));
+        memcpy(recSlot, next, slotSize); hasRecSlot = true;
+        // If either write fails, "next" stays and the next unlock finishes the job.
+        if (nvsWrite("pin", next + slotSize, slotSize) && nvsWrite("rec", next, slotSize)) nvsRemove("next");
         return true;
     }
 
@@ -226,6 +256,28 @@ public:
 private:
     uint8_t key[32] = {}, recSlot[slotSize] = {};
     bool hasRecSlot = false, pinCommitted = false;
+
+    // After an unlock with "next" present: if its slots hold the key in use, the new
+    // recovery code was being stored when the power went, so finish; else drop them.
+    void finishNext(const String &secret, const char *label, const std::vector<uint8_t> &next, size_t at, bool withPin) {
+        uint8_t candidate[32];
+        const bool current = unwrap(secret, label, next.data() + at, candidate) && memcmp(candidate, key, 32) == 0;
+        mbedtls_platform_zeroize(candidate, sizeof(candidate));
+        if (current) {
+            memcpy(recSlot, next.data(), slotSize);
+            if (withPin && !nvsWrite("pin", next.data() + slotSize, slotSize)) return;
+            if (!nvsWrite("rec", next.data(), slotSize)) return;
+        }
+        nvsRemove("next");
+    }
+    // Too many wrong PINs: only the recovery code may work from here.
+    void erasePinSlots() {
+        std::vector<uint8_t> next;
+        if (nvsRead("next", next) && next.size() == 2 * slotSize) {
+            memset(next.data() + slotSize, 0, slotSize); nvsWrite("next", next.data(), next.size());
+        }
+        nvsRemove("pin");
+    }
 
     static String base32(const uint8_t *data, size_t len) {
         static const char *alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";

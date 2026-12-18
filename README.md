@@ -50,7 +50,7 @@ What changed in each release is in [CHANGELOG.md](CHANGELOG.md).
 | If someone has... | They get |
 |---|---|
 | The Cardputer, locked | Nothing usable: the vault needs the PIN, and 10 wrong PINs erase the PIN slot |
-| The Cardputer and your PIN, passkey gate with **Phone required** | No SSH or wake without your phone and its passkey. They can see the saved Wi-Fi and VPN settings, so limit what the device's VPN peer can reach |
+| The Cardputer and your PIN, passkey gate with **Phone required** | No SSH or wake without your phone and its passkey (from 2026.12.18; earlier versions could be tricked with files on the SD card). They can see the saved Wi-Fi and VPN settings, so limit what the device's VPN peer can reach |
 | The Cardputer and your PIN, no gate | The dedicated, restricted keys in the vault. Remove them from your servers if the device is lost |
 | The SD card backup | Nothing without the recovery code |
 | A copy of the flash chip | An offline PIN-guessing attempt. Flash encryption is off so M5Launcher keeps working; see [SECURITY.md](SECURITY.md) |
@@ -209,8 +209,9 @@ set `AGENT_CHAT_ONLY` (for example `"ollama"`). Setup:
   python -m pip install cryptography
   python tools/check_recovery_code.py /path/to/wake.vault
   ```
-- **New recovery code** (Settings → Security): older backups stop opening, so
-  press `K` straight after.
+- **New recovery code** (Settings → Security): asks for your PIN, encrypts the
+  vault with a new key and replaces the backup on the SD card. Copies you made
+  earlier still open with the **old** code, so delete them.
 - **Lost both the PIN and the recovery code?** The vault can't be opened; there
   is no back door. Set the device up again from your files.
 

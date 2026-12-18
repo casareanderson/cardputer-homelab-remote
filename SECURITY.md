@@ -29,7 +29,13 @@ keys stored on the device:
   working; an optional fixed IPv4 address avoids DNS over the VPN without
   skipping the host-name check.
 - **Phone required** (Settings > Security): after the PIN, only Wi-Fi settings
-  are reachable until the phone approves, and stored keys are never used.
+  are reachable until the phone approves, and stored keys are never used. If the
+  gate can't be reached, access stays blocked.
+- **Files on the SD card** (SSH keys, VPN profile, `gate.json`) are imported only
+  after a Y on the device. With Phone required on, the phone must have approved
+  first, or the vault must have been opened with the recovery code.
+- **Locking** overwrites keys and free memory before restarting. Small remnants
+  in memory still in use at that moment can't be ruled out.
 - **Remove old keys** (Settings > Security) deletes the permanent SSH keys from
   the vault. Both settings unlock only after one certificate login has worked.
 - **Limit:** the Wi-Fi passwords and the VPN key must be readable before the

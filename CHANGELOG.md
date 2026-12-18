@@ -2,7 +2,22 @@
 
 ## LabLink 2026.12.18 (not released yet)
 
-Test builds show version 2026.12.17.1. Not tested on a Cardputer yet.
+Test builds show version 2026.12.17.x. The security fixes are not tested on a
+Cardputer yet.
+
+### Security
+A code review found these. Update if you use **Phone required**.
+- **Phone required could be bypassed** by someone with the device and its PIN: a
+  `gate.json` on the SD card replaced the real gate. SD files now need a Y on the
+  device and, with Phone required on, a phone approval first (or an unlock with
+  the recovery code). Certificates must also be issued for this device's key.
+- Wi-Fi menu shortcuts no longer wake the server or open the SSH login while the
+  phone lock is on, and an unreachable gate no longer counts as a yes.
+- Turning Phone required off needs a certificate login first, like turning it on.
+- **New recovery code** now changes the encryption key as well, after asking for
+  the PIN, and replaces the SD card's backup. Backups made earlier still open with
+  the old code: delete them.
+- Locking now wipes keys and free memory before it restarts.
 
 ### Passkey gate on weak Wi-Fi
 - Wi-Fi power saving is off while LabLink talks to the gate.

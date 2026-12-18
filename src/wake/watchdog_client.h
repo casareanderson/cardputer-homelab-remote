@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <lwip/sockets.h>
+#include <mbedtls/platform_util.h>
 #include "bridge_protocol.h"
 
 class WatchdogClient {
@@ -16,6 +17,7 @@ public:
     String homeHost, awayHost;
     unsigned int port = wdcp::Port;
     bool configured = false;
+    void wipe() { mbedtls_platform_zeroize(key, sizeof(key)); configured = false; }
     struct Reply { int fd = -1; String status = "Bridge connection failed"; bool verified = false; };
     bool load(JsonDocument &config) {
         configured = false;

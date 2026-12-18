@@ -13,6 +13,7 @@
 #include <libssh/libssh.h>
 #include <mbedtls/base64.h>
 #include <freertos/queue.h>
+#include <esp_heap_caps.h>
 #include "device_log.h"
 #include "terminal_screen.h"
 #include "credential_vault.h"
@@ -38,6 +39,9 @@ static String vaultInput, vaultNewPin, recoveryCode;
 static bool vaultFromSdPlaintext = false;   // remove wake.json/key from SD once sealed
 // In-session changes from Settings > Security (vault already unlocked).
 static bool changingPin = false, rotatingRecovery = false;
+static uint32_t lastActivity = 0;
+static bool recoveryProved = false;   // the recovery code was entered this session
+static bool sdImportWaiting = false;  // SD files found while the phone lock is on
 static uint32_t unlockAfter = 0;
 static unsigned int unlockFailures = 0;
 static bool sdAvailable = false;
@@ -66,7 +70,7 @@ static String terminalRoute = "auto", jumpUser = "cardputer-jump";
 // helper that sends the wake packet and relays the jump. Set in the config.
 static String serverName = "Server", helperName = "Helper";
 static constexpr const char *APP_NAME = "LabLink";
-static constexpr const char *APP_VERSION = "2026.12.17.1";
+static constexpr const char *APP_VERSION = "2026.12.17.2";
 static unsigned int terminalPort = 22;
 static uint8_t terminalFontSize = 1;
 static std::atomic<unsigned int> terminalDimensions{40u << 16 | 13u};
@@ -502,7 +506,7 @@ static void draw() {
             uint8_t fails = vault.failures();
             if (fails) ui::text(L, y, String(int(CredentialVault::maxPinFailures - fails)) + " tries left before PIN is erased", ui::BAD);
             drawFooter("ENTER unlock   Fn+R recovery code", ui::DIM);
-        } else drawFooter(vaultFromSdPlaintext || changingPin ? "ENTER next   Fn+Q cancel" : "ENTER next", ui::DIM);
+        } else drawFooter(vaultFromSdPlaintext || changingPin || (rotatingRecovery && vaultMode == VaultMode::CheckPin) ? "ENTER next   Fn+Q cancel" : "ENTER next", ui::DIM);
         return;
     }
     if (terminalMode != TerminalMode::Off) {
@@ -680,10 +684,54 @@ static bool loadConfig() {
 
 // With the vault unlocked, wake_key.pem / terminal_key.pem placed on the SD
 // card are moved into the encrypted vault and the plaintext files deleted.
+// Anyone can put files on the card, so nothing is imported without a Y here. With
+// Phone required on, the phone (or the recovery code) comes first: otherwise a
+// planted gate.json could stand in for the real gate.
+static bool sdImportAllowed() {
+    std::vector<String> found;
+    if (SD.exists("/wake_key.pem")) found.push_back("Wake SSH key");
+    if (SD.exists("/terminal_key.pem")) found.push_back("Terminal SSH key");
+    auto field = [](const char *path, const char *name) {
+        JsonDocument doc; File file = SD.open(path);
+        if (file && file.size() > 0 && file.size() <= 1024) deserializeJson(doc, file);
+        if (file) file.close();
+        String value = doc[name] | "unreadable";
+        for (size_t i = 0; i < value.length(); ++i) if (value[i] < 32 || value[i] > 126) value.setCharAt(i, '?');
+        return value;
+    };
+    if (SD.exists("/backup_wg.json")) found.push_back("VPN to " + field("/backup_wg.json", "endpoint"));
+    if (SD.exists("/gate.json")) found.push_back("Gate at " + field("/gate.json", "host"));
+    sdImportWaiting = false;
+    if (found.empty()) return false;
+    if (gateLocked() && !recoveryProved) {
+        sdImportWaiting = true; status = "SD files wait for phone approval";
+        Log.println("vault: SD files not imported: phone approval needed first");
+        return false;
+    }
+    auto &d = M5Cardputer.Display;
+    d.fillScreen(ui::BG); drawHeader("Import from SD?");
+    int y = 20;
+    for (auto &line : found) { ui::text(4, y, ui::fit(line, d.width() - 8)); y += 12; }
+    ui::text(4, y + 6, "Replaces what is stored now.", ui::DIM);
+    ui::text(4, y + 18, "Not yours? Press N.", ui::DIM);
+    drawFooter("Y import   N keep mine", ui::DIM);
+    bool yes = false;
+    for (uint32_t started = millis(); millis() - started < 60000; delay(20)) {
+        M5Cardputer.update();
+        if (!(M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed())) continue;
+        bool no = false;
+        for (char c : M5Cardputer.Keyboard.keysState().word) { yes |= c == 'y' || c == 'Y'; no |= c == 'n' || c == 'N' || c == '`'; }
+        if (yes || no) break;
+    }
+    lastActivity = millis();
+    if (!yes) { status = "SD files not imported"; Log.println("vault: SD import declined"); }
+    return yes;
+}
+
 static void importKeysFromSd() {
     if (!vault.unlocked) return;
     if (!sdAvailable) { SPI.begin(40, 39, 14, 12); sdAvailable = SD.begin(12, SPI, 25000000); }
-    if (!sdAvailable) return;
+    if (!sdAvailable || !sdImportAllowed()) return;
     struct { const char *path, *field, *label; String *target; } files[] = {
         {"/wake_key.pem", "wake_private_key", "Wake", &privateKey},
         {"/terminal_key.pem", "terminal_private_key", "Terminal", &terminalKey},
@@ -789,13 +837,14 @@ static int authPublicKey(ssh_session session, int profile, const String &storedP
     return rc;
 }
 
-// True when a passkey approval is needed first; starts it.
+// True when the caller must stop: an approval was started, or it could not be
+// started and Phone required is on.
 static bool gateNeedsApproval() {
     if (!gateConfig.configured || gateAccess.active() || (gateSkipped && !gateRequired)) return false;
     status = "Asking the gate...";
     draw();
     gateFlow.start(gateConfig);
-    if (gateFlow.state == gate::State::Failed) { status = gateFlow.message; gateFlow.reset(); return false; }
+    if (gateFlow.state == gate::State::Failed) { status = gateFlow.message; gateFlow.reset(); return gateLocked(); }
     return true;
 }
 
@@ -1069,6 +1118,27 @@ static bool removePlainSdFiles() {
     return removed;
 }
 
+// Lock: wipe every secret, then restart. A restart alone leaves RAM as it was, so
+// keys could be read back over USB without the PIN. Freed copies (JSON, SSH, TLS)
+// are covered by overwriting all free heap.
+static void secureRestart() {
+    backupRoute.wipe(); watchdogClient.wipe();
+    vault.lock(); gateAccess.clear(); gateFlow.reset(); picker.clear();
+    for (String *s : {&privateKey, &terminalKey, &password, &hotspotPassword, &pendingPassword, &wifiInput,
+                      &vaultInput, &vaultNewPin, &recoveryCode, &terminalPassword, &terminalInput})
+        clearPassword(*s);
+    mbedtls_platform_zeroize(homeEntries, sizeof(homeEntries)); homeCount = 0;
+    configDoc.clear(); configDoc.shrinkToFit();
+    terminalScreen.clear();
+    WiFi.mode(WIFI_OFF); delay(50);
+    for (size_t size; (size = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)) >= 16;) {
+        void *block = heap_caps_malloc(size, MALLOC_CAP_8BIT);
+        if (!block) break;
+        mbedtls_platform_zeroize(block, size);   // kept on purpose: we restart next
+    }
+    ESP.restart();
+}
+
 // Start a new vault, or convert a v1 one: new data key and recovery code.
 static bool beginFreshVault() {
     // Enable the RF entropy source before generating keys. No credentials are
@@ -1106,7 +1176,8 @@ static void vaultKeys(const Keyboard_Class::KeysState &keys) {
         if (keys.fn && (c == 'q' || c == 'Q') && (changingPin || rotatingRecovery) &&
             (vaultMode == VaultMode::CheckPin || vaultMode == VaultMode::NewPin || vaultMode == VaultMode::ConfirmPin)) {
             clearPassword(vaultInput); clearPassword(vaultNewPin);
-            changingPin = false; vaultMode = VaultMode::Off; status = "PIN unchanged"; return;
+            status = rotatingRecovery ? "Recovery code unchanged" : "PIN unchanged";
+            changingPin = rotatingRecovery = false; vaultMode = VaultMode::Off; return;
         }
         if (keys.fn && (c == 'q' || c == 'Q') && vaultFromSdPlaintext &&
             (vaultMode == VaultMode::ShowRecovery || vaultMode == VaultMode::NewPin || vaultMode == VaultMode::ConfirmPin)) {
@@ -1137,7 +1208,11 @@ static void vaultKeys(const Keyboard_Class::KeysState &keys) {
         clearPassword(vaultInput);
         if (rotatingRecovery) {
             rotatingRecovery = false; clearPassword(recoveryCode);
-            vaultMode = VaultMode::Off; status = "New recovery code saved"; return;
+            // Earlier backups still open with the old code: replace them on this card.
+            bool saved = backupVaultToSd();
+            if (saved) SD.remove("/wake.vault.bak");
+            vaultMode = VaultMode::Off;
+            status = saved ? "New code saved; delete other backups" : "Code changed; delete old SD backups"; return;
         }
         vaultMode = VaultMode::NewPin; status = "";
         return;
@@ -1145,6 +1220,14 @@ static void vaultKeys(const Keyboard_Class::KeysState &keys) {
     case VaultMode::CheckPin: {
         status = "Checking..."; draw();
         bool ok = vault.checkPin(vaultInput);
+        if (ok && rotatingRecovery) {
+            status = "Encrypting with a new key..."; draw();
+            ok = vault.newRecovery(vaultInput, configDoc, recoveryCode);
+            clearPassword(vaultInput);
+            if (ok) { vaultMode = VaultMode::ShowRecovery; status = ""; }
+            else { rotatingRecovery = false; vaultMode = VaultMode::Off; status = "Could not create code; old one kept"; }
+            return;
+        }
         clearPassword(vaultInput);
         if (!ok) {
             unlockAfter = millis() + 2000;
@@ -1221,7 +1304,7 @@ static void vaultKeys(const Keyboard_Class::KeysState &keys) {
             unlockAfter = millis() + (unlockFailures < 6 ? unlockFailures * 1000 : 30000);
             status = "Unlock failed; wait, then retry"; return;
         }
-        unlockFailures = 0;
+        unlockFailures = 0; recoveryProved = !v1;
         // v1 data is re-encrypted under a fresh key; v2 keeps its key and
         // recovery code and only needs a new PIN.
         if (v1 && !vault.prepareFresh(recoveryCode)) { configDoc.clear(); status = "Key generation failed"; return; }
@@ -1489,10 +1572,10 @@ static void terminalTask(void *) {
 static void startTerminal() {
     if (!terminalTx) terminalTx = xQueueCreate(256, sizeof(char));
     if (!terminalRx) terminalRx = xQueueCreate(16, sizeof(TerminalOutput));
-    if (!terminalTx || !terminalRx) {
+    if (!terminalTx || !terminalRx || gateLocked()) {
         clearPassword(terminalPassword);
         terminalMode = TerminalMode::Off;
-        status = "Not enough memory for terminal";
+        status = gateLocked() ? "Phone approval required" : "Not enough memory for terminal";
         return;
     }
     xQueueReset(terminalTx);
@@ -1815,7 +1898,6 @@ static const uint8_t BRIGHTNESS[] = {255, 170, 100, 45};
 static const char *BRIGHTNESS_NAME[] = {"100%", "66%", "40%", "18%"};
 static const uint32_t DIM_MS[] = {0, 30000, 60000, 300000};
 static const char *DIM_NAME[] = {"Never", "30 s", "1 min", "5 min"};
-static uint32_t lastActivity = 0;
 static uint8_t lockSetting = 2;   // index into LOCK_MS
 static const uint32_t LOCK_MS[] = {0, 300000, 600000, 1800000};
 static const char *LOCK_NAME[] = {"Never", "5 min", "10 min", "30 min"};
@@ -1911,6 +1993,7 @@ static void startScan() {
 // Start the helper task for the job already chosen (helperJob / helperTarget).
 static void launchHelper() {
     if (updates.busy()) { status = "Update in progress; try again"; return; }
+    if (gateLocked()) { connectAfterWake = false; status = "Phone approval required"; return; }
     activeHost = (atHome() || vpnWanted()) && !homeHost.isEmpty() ? homeHost : host;
     status = helperJob == HelperJob::List ? "Asking " + helperName + " for its list..." :
              helperJob == HelperJob::Status ? String("Asking every box (up to 30 s)...") : String("Connecting securely...");
@@ -1957,8 +2040,8 @@ static void startWake(bool thenSsh) {
     bool connected = WiFi.status() == WL_CONNECTED;
     if (!connected) status = "Wi-Fi offline";
     else if (!watchdogSelected && (host.isEmpty() || (privateKey.isEmpty() && !gateConfig.configured))) status = "No wake key or host";
-    else if (!watchdogSelected && backupRoute.usable(vpnWanted(), atHome()) && gateNeedsApproval()) return;
     else if (!backupRoute.usable(vpnWanted(), atHome())) status = "Away VPN not ready yet";
+    else if ((!watchdogSelected || gateLocked()) && gateNeedsApproval()) return;
     else if (thenSsh && (!terminalPin.startsWith("SHA256:") || terminalPin.length() != 50)) status = "Set terminal fingerprint first";
     else {
         connectAfterWake = thenSsh;
@@ -2072,7 +2155,7 @@ static std::vector<MenuItem> buildMenu() {
         m.push_back({"Agent Chat", "AI tools on " + serverName + " (C)", [] { startAgentChat(); }});
         m.push_back({"Settings", online ? "Wi-Fi: " + WiFi.SSID() : String("Wi-Fi offline"), [] { screen = Screen::Settings; }});
         if (vault.unlocked) m.push_back({"Lock", "Restart; PIN needed (L)", [] {
-            status = "Locking; PIN needed"; draw(); delay(100); ESP.restart(); }});
+            status = "Locking; PIN needed"; draw(); delay(100); secureRestart(); }});
         break;
     case Screen::Updates:
         for (size_t i = 0; i < boxes.size(); ++i) {
@@ -2211,14 +2294,13 @@ static std::vector<MenuItem> buildMenu() {
             m.push_back({"Change PIN", "", [] {
                 changingPin = true; clearPassword(vaultInput); vaultMode = VaultMode::CheckPin; status = ""; }});
             m.push_back({"New recovery code", "", [] {
-                if (vault.newRecovery(recoveryCode)) { rotatingRecovery = true; clearPassword(vaultInput); vaultMode = VaultMode::ShowRecovery; status = ""; }
-                else status = "Could not create code"; }});
+                rotatingRecovery = true; clearPassword(vaultInput); vaultMode = VaultMode::CheckPin; status = ""; }});
             if (gateConfig.configured) {
                 m.push_back({"Passkey access", gateAccess.left(), [] {
                     if (gateAccess.active()) { gateAccess.clear(); status = "Passkey access ended"; return; }
                     gateSkipped = false; gateNeedsApproval(); }});
                 m.push_back({"Phone required", gateRequired ? "On" : "Off", [] {
-                    if (!gateRequired && !gateCertLoginOk.load()) { status = "First wake or SSH with the pass"; return; }
+                    if (!gateCertLoginOk.load()) { status = "First wake or SSH with the pass"; return; }
                     configDoc["gate_required"] = !gateRequired;
                     if (!vault.save(configDoc)) { configDoc["gate_required"] = gateRequired; status = "Storage write failed"; return; }
                     gateRequired = !gateRequired;
@@ -2238,7 +2320,7 @@ static std::vector<MenuItem> buildMenu() {
             m.push_back({"SD backup", "K", [] {
                 status = backupVaultToSd() ? "Encrypted SD backup saved" : "Backup failed; check SD card"; }});
             m.push_back({"Lock & restart", "L", [] {
-                status = "Locking; PIN needed"; draw(); delay(100); ESP.restart(); }});
+                status = "Locking; PIN needed"; draw(); delay(100); secureRestart(); }});
         } else {
             m.push_back({"Encrypt storage", "E", [] {
                 clearPassword(vaultInput); clearPassword(vaultNewPin);
@@ -2581,7 +2663,7 @@ static void menuKeys(const Keyboard_Class::KeysState &keys) {
         case 'h': case 'H': startScan(); return;
         case 'r': case 'R': toggleRotation(); return;
         case 'k': case 'K': if (vault.unlocked) status = backupVaultToSd() ? "Encrypted SD backup saved" : "Backup failed; check SD card"; return;
-        case 'l': case 'L': if (vault.unlocked) { status = "Locking; PIN needed"; draw(); delay(100); ESP.restart(); } return;
+        case 'l': case 'L': if (vault.unlocked) { status = "Locking; PIN needed"; draw(); delay(100); secureRestart(); } return;
         case 'e': case 'E': if (!vault.unlocked) { vaultFromSdPlaintext = true; beginFreshVault(); } return;
         default: break;
         }
@@ -2677,7 +2759,7 @@ void loop() {
                terminalMode != TerminalMode::Running && millis() - lastActivity > LOCK_MS[lockSetting]) {
         // Auto-lock: restarting wipes the keys from RAM; the PIN is needed again.
         Log.println("vault: auto-lock after idle");
-        ESP.restart();
+        secureRestart();
     } else if (!screenAsleep && DIM_MS[dimSetting] && terminalMode != TerminalMode::Running &&
                millis() - lastActivity > DIM_MS[dimSetting]) {
         screenAsleep = true;
@@ -2718,13 +2800,14 @@ void loop() {
         } else if (millis() - lastDraw > 1000) { draw(); lastDraw = millis(); }
         delay(20); return;
     }
+    if (sdImportWaiting && !busy && !gateLocked() && terminalMode == TerminalMode::Off) { importKeysFromSd(); draw(); }
     // Phone required: until approved, only Wi-Fi settings are reachable.
     if (!busy && gateLockScreen()) {
         if (keyEvent) {
             auto keys = M5Cardputer.Keyboard.keysState();
             bool wifi = false, lock = false;
             for (char c : keys.word) { if (c == 'w' || c == 'W') wifi = true; if (c == 'l' || c == 'L') lock = true; }
-            if (lock) { status = "Locking; PIN needed"; draw(); delay(100); ESP.restart(); }
+            if (lock) { status = "Locking; PIN needed"; draw(); delay(100); secureRestart(); }
             else if (wifi) { screen = Screen::Wifi; status = ""; }
             else if (keys.enter) gateNeedsApproval();
         }

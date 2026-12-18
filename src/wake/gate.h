@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #pragma once
+#include "gate_cert.h"
 #include "net_quality.h"
 #include "wifi_awake.h"
 
@@ -287,8 +288,8 @@ public:
         if (s != "approved") { state = State::Expired; message = "Request expired"; reset(false); return; }
         String t = doc["certificates"]["terminal"] | "", w = doc["certificates"]["wake"] | "";
         int hours = doc["hours"] | 0;
-        const char *type = "ssh-ed25519-cert-v01@openssh.com ";
-        if (!t.startsWith(type) || !w.startsWith(type) || hours < 1 || hours > 24) {
+        const std::string mine = publicLine.c_str();
+        if (!gatecert::carriesKey(t.c_str(), mine) || !gatecert::carriesKey(w.c_str(), mine) || hours < 1 || hours > 24) {
             state = State::Failed; message = "Certificates invalid"; reset(false); return;
         }
         out.clear();

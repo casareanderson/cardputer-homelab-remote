@@ -14,6 +14,7 @@
 extern "C" {
 #include "wireguardif.h"
 #include "wireguard-platform.h"
+#include "wireguard.h"
 }
 #include <lwip/netif.h>
 #endif
@@ -102,6 +103,19 @@ public:
 #endif
     }
     bool handshake = false;
+    // Before a lock restart only: the tunnel can't be used afterwards. The
+    // interface itself stays up, as taking it down can crash open sockets.
+    void wipe() {
+#ifdef CARDPUTER_WIREGUARD
+        netif *n = netif_default;
+        if (n && n->state && n->name[0] == 'w' && n->name[1] == 'g') {
+            auto *device = static_cast<wireguard_device *>(n->state);
+            mbedtls_platform_zeroize(device->private_key, sizeof(device->private_key));
+        }
+#endif
+        for (size_t i = 0; i < privateKey.length(); ++i) privateKey.setCharAt(i, 0);
+        privateKey = ""; configured = false;
+    }
     bool usable(bool enabled, bool home) const {
         return !enabled || (home && state.load() == Idle) || (compiled() && state.load() == Ready);
     }
