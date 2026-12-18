@@ -44,9 +44,14 @@ int main() {
         const String oldCode = fresh(doc); const auto oldBackup = backup();
         CredentialVault v; JsonDocument d; String code;
         assert(v.unlockPin(PIN, d) == Result::Ok);
-        assert(!v.newRecovery("99999999", d, code));   // wrong PIN changes nothing
-        assert(opensCode(oldCode));
-        assert(v.newRecovery(PIN, d, code) && code != oldCode);
+        assert(!v.prepareRecovery("99999999", code));   // wrong PIN changes nothing
+        assert(v.commitRecovery(d) == CredentialVault::Commit::Failed && opensCode(oldCode));
+        // shown but not confirmed (power cut, auto-lock or cancel): the old code stays
+        assert(v.prepareRecovery(PIN, code) && code != oldCode);
+        assert(opensCode(oldCode) && !opensCode(code) && opensPin());
+        v.dropPending();
+        assert(v.commitRecovery(d) == CredentialVault::Commit::Failed && opensCode(oldCode));
+        assert(v.prepareRecovery(PIN, code) && v.commitRecovery(d) == CredentialVault::Commit::Done);
         d["later"] = true; assert(v.save(d));
         assert(opensPin() && opensCode(code) && !opensCode(oldCode));
         assert(!Flash::data().count("next"));
@@ -58,9 +63,9 @@ int main() {
     for (int cut = 0;; ++cut) {
         const String oldCode = fresh(doc); String code; bool finished = false;
         CredentialVault v; JsonDocument d;
-        assert(v.unlockPin(PIN, d) == Result::Ok);
+        assert(v.unlockPin(PIN, d) == Result::Ok && v.prepareRecovery(PIN, code));
         Flash::left() = cut;
-        try { finished = v.newRecovery(PIN, d, code); } catch (PowerCut &) {}
+        try { finished = v.commitRecovery(d) == CredentialVault::Commit::Done; } catch (PowerCut &) {}
         const auto atCut = Flash::data();
         Flash::left() = -1;
         // straight to the recovery code: one of the two opens it, never both
@@ -85,6 +90,19 @@ int main() {
         ++cuts;
         if (finished) break;
     }
-    assert(cuts > 5);
+    assert(cuts > 4);
+    // a write that fails without a power cut: whatever is reported must be true
+    for (int bad = 0; bad < 6; ++bad) for (int times : {1, 2}) {
+        const String oldCode = fresh(doc); String code;
+        CredentialVault v; JsonDocument d;
+        assert(v.unlockPin(PIN, d) == Result::Ok && v.prepareRecovery(PIN, code));
+        Flash::skip() = bad; Flash::fail() = times;
+        const auto result = v.commitRecovery(d);
+        Flash::fail() = 0;
+        const auto now = Flash::data();
+        assert(opensCode(result == CredentialVault::Commit::Failed ? oldCode : code)); Flash::data() = now;
+        assert(!opensCode(result == CredentialVault::Commit::Failed ? code : oldCode)); Flash::data() = now;
+        assert(opensPin() && !Flash::data().count("next"));
+    }
     printf("vault: ok, %d power-cut points\n", cuts);
 }

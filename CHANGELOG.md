@@ -11,11 +11,14 @@ A code review found these. Update if you use **Phone required**.
   `gate.json` on the SD card replaced the real gate. SD files now need a Y on the
   device and, with Phone required on, a phone approval first (or an unlock with
   the recovery code). Certificates must also be issued for this device's key.
+- The phone lock can't stop someone with the PIN from installing other firmware
+  and reading stored keys: use **Remove old keys** as well.
 - Wi-Fi menu shortcuts no longer wake the server or open the SSH login while the
   phone lock is on, and an unreachable gate no longer counts as a yes.
 - Turning Phone required off needs a certificate login first, like turning it on.
 - **New recovery code** now changes the encryption key as well, after asking for
-  the PIN, and replaces the SD card's backup. Backups made earlier still open with
+  the PIN, and replaces the SD card's backup. Nothing changes until you have typed
+  back the end of the new code. Backups made earlier still open with
   the old code: delete them.
 - Locking now wipes keys and free memory before it restarts.
 

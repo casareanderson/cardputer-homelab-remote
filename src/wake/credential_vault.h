@@ -19,7 +19,7 @@
 //   "pin"  - key derived from a 6-12 digit PIN (PBKDF2-SHA256)
 //   "rec"  - key derived from a random 160-bit recovery code shown once as a QR
 // NVS namespace "cp-vault" holds: data, pin, rec, fails, and "next" while a new
-// recovery code is being stored (see newRecovery).
+// recovery code is being stored (see commitRecovery).
 // After maxPinFailures wrong PINs the "pin" slot is erased; the recovery code
 // then restores access and a new PIN is chosen. The attempt counter is written
 // before each try so cutting power does not reset it.
@@ -49,7 +49,7 @@ public:
     void lock() {
         mbedtls_platform_zeroize(key, sizeof(key));
         mbedtls_platform_zeroize(recSlot, sizeof(recSlot));
-        unlocked = hasRecSlot = false;
+        dropPending(); unlocked = hasRecSlot = false;
     }
 
     // ---- state queries -------------------------------------------------
@@ -175,33 +175,51 @@ public:
     // Replace the recovery code AND the data key, so the old code can't open this
     // vault or any later backup. Backups made earlier keep their old key: they
     // still open with the old code and must be deleted.
-    // Order: "next" (both new slots), data, pin, rec, remove "next". Cut the power
-    // at any point and the PIN still unlocks; finishNext() completes the change.
-    bool newRecovery(const String &pin, const JsonDocument &doc, String &code) {
+    // Two steps, so a code the owner has not seen never takes effect:
+    // prepareRecovery() works in RAM only and returns the code to show;
+    // commitRecovery() stores it once the owner has confirmed the code.
+    bool prepareRecovery(const String &pin, String &code) {
+        dropPending();
         if (!unlocked || !checkPin(pin)) return false;
-        uint8_t raw[recoveryBytes], oldKey[32], next[2 * slotSize];
-        memcpy(oldKey, key, sizeof(key));
+        uint8_t raw[recoveryBytes];
         esp_fill_random(raw, sizeof(raw));
         code = base32(raw, sizeof(raw));
         mbedtls_platform_zeroize(raw, sizeof(raw));
-        esp_fill_random(key, sizeof(key));
-        bool ok = wrap(code, "CPV2REC_", recoveryIterations, key, next) &&
-            wrap(pin, "CPV2PIN_", pinIterations, key, next + slotSize) &&
-            nvsWrite("next", next, sizeof(next));
-        if (!ok || !save(doc)) {
+        esp_fill_random(pendingKey, sizeof(pendingKey));
+        hasPending = wrap(code, "CPV2REC_", recoveryIterations, pendingKey, pending) &&
+            wrap(pin, "CPV2PIN_", pinIterations, pendingKey, pending + slotSize);
+        if (!hasPending) { dropPending(); code = ""; }
+        return hasPending;
+    }
+    void dropPending() {
+        mbedtls_platform_zeroize(pendingKey, sizeof(pendingKey));
+        mbedtls_platform_zeroize(pending, sizeof(pending)); hasPending = false;
+    }
+    // Order: "next" (both new slots), data, pin, rec, remove "next". Cut the power
+    // at any point and the PIN still unlocks; finishNext() completes the change.
+    // Unfinished: the new code is in force, but restart before changing the PIN.
+    enum class Commit { Failed, Done, Unfinished };
+    Commit commitRecovery(const JsonDocument &doc) {
+        if (!unlocked || !hasPending) return Commit::Failed;
+        uint8_t oldKey[32];
+        memcpy(oldKey, key, sizeof(key)); memcpy(key, pendingKey, sizeof(key));
+        if (!nvsWrite("next", pending, sizeof(pending)) || !save(doc)) {
             // Keep whichever key opens what is stored now.
             std::vector<uint8_t> data; JsonDocument check;
             if (!(nvsRead("data", data) && decryptV2(data, check))) {
                 memcpy(key, oldKey, sizeof(key)); nvsRemove("next");
-                mbedtls_platform_zeroize(oldKey, sizeof(oldKey));
-                code = ""; return false;
+                mbedtls_platform_zeroize(oldKey, sizeof(oldKey)); dropPending();
+                return Commit::Failed;
             }
         }
         mbedtls_platform_zeroize(oldKey, sizeof(oldKey));
-        memcpy(recSlot, next, slotSize); hasRecSlot = true;
-        // If either write fails, "next" stays and the next unlock finishes the job.
-        if (nvsWrite("pin", next + slotSize, slotSize) && nvsWrite("rec", next, slotSize)) nvsRemove("next");
-        return true;
+        memcpy(recSlot, pending, slotSize); hasRecSlot = true;
+        // If either write fails twice, "next" stays and the next unlock finishes the job.
+        bool done = (nvsWrite("pin", pending + slotSize, slotSize) || nvsWrite("pin", pending + slotSize, slotSize)) &&
+            (nvsWrite("rec", pending, slotSize) || nvsWrite("rec", pending, slotSize));
+        if (done) nvsRemove("next");
+        dropPending();
+        return done ? Commit::Done : Commit::Unfinished;
     }
 
     bool save(const JsonDocument &doc) {
@@ -255,7 +273,8 @@ public:
 
 private:
     uint8_t key[32] = {}, recSlot[slotSize] = {};
-    bool hasRecSlot = false, pinCommitted = false;
+    uint8_t pendingKey[32] = {}, pending[2 * slotSize] = {};   // new recovery + PIN slots, not stored yet
+    bool hasRecSlot = false, pinCommitted = false, hasPending = false;
 
     // After an unlock with "next" present: if its slots hold the key in use, the new
     // recovery code was being stored when the power went, so finish; else drop them.

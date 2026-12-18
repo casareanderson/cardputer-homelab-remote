@@ -17,7 +17,7 @@ keys stored on the device:
 - **RAM-only key and certificates.** After the PIN, LabLink makes a fresh
   Ed25519 key pair in RAM and asks the gate for OpenSSH certificates. The key,
   the certificates and the one-time poll secret are never written to flash or
-  SD; a lock, a reboot or "Passkey access" (ending it early) wipes them.
+  SD; a lock or "Passkey access" (ending it early) wipes them.
   Certificates expire on their own after 1, 8 or 24 hours, and the gate's
   revocation list stops them sooner.
 - **Phone approval with a 4-word check.** Every certificate needs the owner's

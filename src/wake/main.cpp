@@ -1174,8 +1174,9 @@ static void vaultKeys(const Keyboard_Class::KeysState &keys) {
     if (static_cast<int32_t>(millis() - unlockAfter) < 0) return;
     for (char c : pressedChars(keys)) {
         if (keys.fn && (c == 'q' || c == 'Q') && (changingPin || rotatingRecovery) &&
-            (vaultMode == VaultMode::CheckPin || vaultMode == VaultMode::NewPin || vaultMode == VaultMode::ConfirmPin)) {
-            clearPassword(vaultInput); clearPassword(vaultNewPin);
+            (vaultMode == VaultMode::CheckPin || vaultMode == VaultMode::NewPin || vaultMode == VaultMode::ConfirmPin ||
+             (rotatingRecovery && vaultMode == VaultMode::ShowRecovery))) {
+            clearPassword(vaultInput); clearPassword(vaultNewPin); clearPassword(recoveryCode); vault.dropPending();
             status = rotatingRecovery ? "Recovery code unchanged" : "PIN unchanged";
             changingPin = rotatingRecovery = false; vaultMode = VaultMode::Off; return;
         }
@@ -1207,12 +1208,20 @@ static void vaultKeys(const Keyboard_Class::KeysState &keys) {
         }
         clearPassword(vaultInput);
         if (rotatingRecovery) {
+            // The code has been seen and typed back: now store it.
+            status = "Encrypting with a new key..."; draw();
+            const auto result = vault.commitRecovery(configDoc);
             rotatingRecovery = false; clearPassword(recoveryCode);
+            if (result == CredentialVault::Commit::Failed) {
+                vaultMode = VaultMode::Off; status = "Not saved; the old code still works"; return;
+            }
             // Earlier backups still open with the old code: replace them on this card.
             bool saved = backupVaultToSd();
-            if (saved) SD.remove("/wake.vault.bak");
+            if (saved && SD.exists("/wake.vault.bak")) saved = SD.remove("/wake.vault.bak");
             vaultMode = VaultMode::Off;
-            status = saved ? "New code saved; delete other backups" : "Code changed; delete old SD backups"; return;
+            status = saved ? "New code saved; delete other backups" : "Code changed; delete old SD backups";
+            if (result == CredentialVault::Commit::Unfinished) status = "New code works; press L to finish";
+            return;
         }
         vaultMode = VaultMode::NewPin; status = "";
         return;
@@ -1221,8 +1230,7 @@ static void vaultKeys(const Keyboard_Class::KeysState &keys) {
         status = "Checking..."; draw();
         bool ok = vault.checkPin(vaultInput);
         if (ok && rotatingRecovery) {
-            status = "Encrypting with a new key..."; draw();
-            ok = vault.newRecovery(vaultInput, configDoc, recoveryCode);
+            ok = vault.prepareRecovery(vaultInput, recoveryCode);   // nothing is stored yet
             clearPassword(vaultInput);
             if (ok) { vaultMode = VaultMode::ShowRecovery; status = ""; }
             else { rotatingRecovery = false; vaultMode = VaultMode::Off; status = "Could not create code; old one kept"; }

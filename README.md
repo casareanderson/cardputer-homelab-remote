@@ -50,7 +50,7 @@ What changed in each release is in [CHANGELOG.md](CHANGELOG.md).
 | If someone has... | They get |
 |---|---|
 | The Cardputer, locked | Nothing usable: the vault needs the PIN, and 10 wrong PINs erase the PIN slot |
-| The Cardputer and your PIN, passkey gate with **Phone required** | No SSH or wake without your phone and its passkey (from 2026.12.18; earlier versions could be tricked with files on the SD card). They can see the saved Wi-Fi and VPN settings, so limit what the device's VPN peer can reach |
+| The Cardputer and your PIN, passkey gate with **Phone required** | On the device as you left it (2026.12.18 or later): no SSH or wake without your phone and its passkey. They could still install other firmware and read what is stored, so use **Remove old keys** too. A watchdog key, if you set one, can still wake the server. They can see the saved Wi-Fi and VPN settings, so limit what the device's VPN peer can reach |
 | The Cardputer and your PIN, no gate | The dedicated, restricted keys in the vault. Remove them from your servers if the device is lost |
 | The SD card backup | Nothing without the recovery code |
 | A copy of the flash chip | An offline PIN-guessing attempt. Flash encryption is off so M5Launcher keeps working; see [SECURITY.md](SECURITY.md) |
