@@ -199,6 +199,54 @@ It is new and lightly tested: keep another way into your servers.
   only with an update copy on your gate.
 - On the router, limit the device to the hosts and ports it needs (the gate and
   SSH).
+- Your phone needs its own VPN to approve logins away from home; see
+  [Away from home](#away-from-home).
+
+## Away from home
+
+The gate, the helper and your servers stay on your home network. Away from
+home, the Cardputer and the phone that approves each come in over their own VPN.
+
+**Cardputer**
+- Use the [Away VPN](#away-vpn) or a travel router with a VPN home. Phones don't
+  share their VPN with hotspot clients.
+- On a hotspot, answer **N** to "Home network?", or the Away VPN never starts.
+- The tunnel is tried once per boot. If it fails or the Wi-Fi drops, `L`
+  (lock and restart) retries it. Settings > Wi-Fi > Log shows the `vpn:` steps.
+- On the router or overlay, allow the device's VPN address only to the gate
+  (8443), the helper and SSH. Add it to the gate's `GATE_SOURCE_ADDRESSES` and
+  to sshd `AllowUsers` / `from=`.
+
+**Phone**
+- Give it its own VPN peer: a separate WireGuard client, or an overlay peer
+  (NetBird, Tailscale and similar). Don't share the Cardputer's profile.
+- Put it in its own group or firewall rule that reaches only the gate's LAN
+  address on 8443, plus the route to it.
+- Resolve only the gate's name to its LAN address for the phone (overlay DNS
+  for that one name, or the VPN's DNS pointing at your home resolver). Leave
+  other names, such as a public sign-in portal, on public DNS.
+- Turn off Android Private DNS while you approve away from home.
+- The gate's Caddy (`GATE_ALLOWED_CLIENTS`) must allow the address the phone
+  arrives from: its VPN address, or the router's if the route is masqueraded.
+
+**Router**
+- Open only the VPN's ports (for example UDP 51820 for WireGuard, or the
+  overlay's management and relay ports). Never forward the gate's port, and
+  don't publish its name in public DNS.
+- A VPN endpoint needs a public address; WireGuard does not get through CGNAT
+  on its own.
+
+**Check it, with Wi-Fi off on the phone (mobile data only)**
+1. Phone VPN on: `https://<gate-host>:8443` opens the sign-in page.
+2. Phone VPN off: the same address doesn't resolve or connect.
+3. Cardputer on your hotspot, then `L` and the PIN: "Away VPN connected".
+4. Scan the QR, check the 4 words, approve: wake and SSH work.
+
+| Phone browser says | Fix |
+|---|---|
+| Name not resolved | Private DNS is on, or the VPN doesn't serve the gate's name |
+| Timed out | The phone's VPN group or route doesn't reach the gate |
+| 403 | `GATE_ALLOWED_CLIENTS` doesn't include the phone's address |
 
 ## Firmware updates
 

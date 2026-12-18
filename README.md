@@ -63,8 +63,9 @@ The full boundary and its limits are in [SECURITY.md](SECURITY.md).
 - A server to wake and log in to, with **SSH** and **Wake-on-LAN** enabled.
 - A small always-on machine on the same network (a Raspberry Pi, NAS or
   similar) to run the wake helper, and optionally the passkey gate.
-- For away-from-home use: a travel router with a VPN home, or WireGuard on your
-  home router.
+- For away-from-home use: a VPN home for **both** the Cardputer and your phone
+  (WireGuard on your home router, a travel router with a VPN home, or an
+  overlay such as NetBird). See [Away from home](#away-from-home).
 - Optional: [M5Launcher](https://github.com/bmorcelli/Launcher), to keep
   LabLink alongside other firmware.
 
@@ -188,14 +189,30 @@ set `AGENT_CHAT_ONLY` (for example `"ollama"`). Setup:
 
 ## Away from home
 
-- **Travel router**: if it has a VPN to your home network, LabLink uses it as
-  if it were at home.
-- **Jump route**: SSH through the helper to a server that is only reachable
-  inside your network. See [SETUP.md](SETUP.md#jump-route).
-- **Away VPN**: WireGuard to your home router, started on any Wi-Fi that isn't
-  home or the travel router (for example a phone hotspot). Built in from
-  2026.12.17 and off until you import a profile; still lightly tested. See
-  [SETUP.md](SETUP.md#away-vpn).
+Nothing in LabLink is published to the internet. Away from home, every device
+that takes part comes in over a VPN, and the passkey gate keeps a LAN-only name.
+
+| Device | How it gets home | What it may reach |
+|---|---|---|
+| Cardputer | Its own tunnel: the **Away VPN** (WireGuard), a travel router with a VPN home, or the **jump route** | The gate (port 8443), the wake helper and SSH |
+| Phone that approves | Its own VPN app (WireGuard or an overlay such as NetBird) | The gate only (port 8443) |
+
+- **The phone needs its own VPN.** It opens the approval page from the QR code,
+  and the gate answers only on your network. Phones don't pass their VPN on to
+  hotspot clients, so the Cardputer still needs its own tunnel, even on your
+  phone's hotspot.
+- **The gate's name stays private.** Resolve it to its LAN address only at home
+  and over the VPN (a resolver rewrite, or the overlay's DNS for that one name).
+  Don't add a public DNS record, and don't forward the gate's port.
+- **Turn off Android Private DNS** (or any smart-DNS app that sets it) while
+  approving away from home. It overrides the VPN's DNS and the gate's name won't
+  resolve.
+- **Keep the sign-in page reachable.** If the gate sends you to a sign-in portal
+  on another name, the phone must reach that too, over the VPN or publicly.
+- **The only open router ports** are the VPN's own: the WireGuard port, or the
+  overlay's management and relay ports.
+
+Setup, with a checklist: [SETUP.md](SETUP.md#away-from-home).
 
 ## Backups and recovery
 
@@ -226,6 +243,7 @@ set `AGENT_CHAT_ONLY` (for example `"ollama"`). Setup:
 | "Gate unreachable" or "Gate TLS check failed" | Check the gate's address, port and certificate; away from home, check the VPN allows the gate |
 | "First wake or SSH with the pass" | Phone required and Remove old keys unlock after one successful certificate login |
 | "Away VPN not ready yet" | Wait for the clock sync and tunnel; `L` restarts to retry |
+| Phone can't open the approval page away from home | Turn the phone's VPN on and Android Private DNS off; see [SETUP.md](SETUP.md#away-from-home) |
 | "Agent Chat needs a key or passkey" | Approve a pass on your phone first (or keep a terminal key in the vault) |
 | Agent Chat login refused | Check the server lets the account in: its principal or key, and `AllowUsers` if your sshd uses it. See [docs/AGENT-CHAT.md](docs/AGENT-CHAT.md) |
 | Settings → Update fails, or the updated app won't start | Known problem on 2026.12.11.2 to .4. Install `LabLink.bin` from the SD card with Launcher (see [Installing](#installing)) |
@@ -273,7 +291,7 @@ ranges (192.0.2.x, RFC 5737) and must be replaced.
 
 | | |
 |---|---|
-| [SETUP.md](SETUP.md) | Helper, keys, first boot, routes, away VPN, updates |
+| [SETUP.md](SETUP.md) | Helper, keys, first boot, routes, away from home, updates |
 | [docs/PASSKEY-GATE.md](docs/PASSKEY-GATE.md) | Phone-approved logins with the passkey gate |
 | [docs/AGENT-CHAT.md](docs/AGENT-CHAT.md) | AI command-line tools from the Cardputer |
 | [SECURITY.md](SECURITY.md) | Security boundary and its limits |

@@ -33,6 +33,8 @@ service that provides the API below works too.
   `AuthorizedPrincipalsFile`, `RevokedKeys`).
 - A passkey on your phone, and ideally a second one (a hardware security key)
   as a backup.
+- To approve away from home: a VPN on the phone that reaches the gate, and the
+  gate's name resolving over it. See [SETUP.md](../SETUP.md#away-from-home).
 
 ## Setting up the Cardputer
 1. Copy `examples/gate.example.json` to the SD card as `/gate.json` and fill in
