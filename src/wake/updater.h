@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #pragma once
+#include "wifi_awake.h"
 
 // LabLink signed updates from GitHub releases.
 //
@@ -334,23 +335,15 @@ private:
 
     static String base() { return String("https://github.com/") + LABLINK_UPDATE_REPO + "/releases/"; }
 
-    // Wi-Fi modem sleep (the Arduino default) drops incoming frames on long
-    // transfers: GitHub then resends the same packet with growing gaps and the
-    // download stalls. Keep the radio awake while an update job runs.
-    struct Awake {
-        Awake() { WiFi.setSleep(false); }
-        ~Awake() { WiFi.setSleep(true); }
-    };
-
     static void checkTask(void *arg) {
         auto *u = static_cast<Updater *>(arg);
-        { Awake awake; u->check(); }
+        { WifiAwake awake; u->check(); }
         u->finished = true;
         vTaskDelete(nullptr);
     }
     static void downloadTask(void *arg) {
         auto *u = static_cast<Updater *>(arg);
-        { Awake awake; u->download(); }
+        { WifiAwake awake; u->download(); }
         u->finished = true;
         vTaskDelete(nullptr);
     }

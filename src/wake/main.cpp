@@ -66,7 +66,7 @@ static String terminalRoute = "auto", jumpUser = "cardputer-jump";
 // helper that sends the wake packet and relays the jump. Set in the config.
 static String serverName = "Server", helperName = "Helper";
 static constexpr const char *APP_NAME = "LabLink";
-static constexpr const char *APP_VERSION = "2026.12.17";
+static constexpr const char *APP_VERSION = "2026.12.17.1";
 static unsigned int terminalPort = 22;
 static uint8_t terminalFontSize = 1;
 static std::atomic<unsigned int> terminalDimensions{40u << 16 | 13u};
@@ -383,12 +383,28 @@ static void strong(int x, int y, const String &s, uint16_t c, uint16_t bg = BG) 
 static void text(int x, int y, const String &s, uint16_t c = INK) {
     auto &d = M5Cardputer.Display; d.setTextColor(c, BG); d.setCursor(x, y); d.print(s);
 }
+// Signal bars, right-aligned to x, 11 px wide and 8 px high.
+static void bars(int x, int y, int rssi, uint16_t c) {
+    auto &d = M5Cardputer.Display;
+    const int full = net::signalBars(rssi);
+    for (int i = 0; i < 4; ++i) {
+        const int h = i < full ? 2 + i * 2 : 1;
+        d.fillRect(x - 11 + i * 3, y + 8 - h, 2, h, c);
+    }
+}
+// Shorten to fit, in the current font.
+static String fit(String s, int width) {
+    auto &d = M5Cardputer.Display;
+    if (d.textWidth(s) <= width) return s;
+    while (s.length() > 1 && d.textWidth(s + "~") > width) s.remove(s.length() - 1);
+    return s + "~";
+}
 // Status line colour from the message itself.
 static uint16_t tone(const String &s) {
     String m = s; m.toLowerCase();
     static const char *neutral[] = {"unchanged", "kept", "cancel", "not encrypted"};
     static const char *bad[] = {"fail", "invalid", "missing", "cannot", "could not", "not enough", "doesn't", "differ",
-        "erased", "check ", "not ready", "not configured", "not verified", "offline", "oversized", "duplicate", "maximum",
+        "weak", "erased", "check ", "not ready", "not configured", "not verified", "offline", "oversized", "duplicate", "maximum",
         "wrong", "refused", "denied", "timed out", "no answer", "not found", "not saved", "must ", "error", "tries left"};
     static const char *good[] = {"saved", "changed", "pin set", "connected", "reachable", "awake", "sent", "done",
         "unlocked", "joined", "imported", "forgot "};
@@ -530,12 +546,13 @@ static void draw() {
             const uint16_t fg = chosen ? ui::BG : typed ? ui::DIM : ui::INK, bg = chosen ? ui::INK : ui::BG;
             if (chosen) d.fillRect(2, y, d.width() - 4, rowH - 1, ui::INK);
             String row = typed ? String("+ Type network name") : scanSsids[i];
-            if (!typed && netKind(scanSsids[i]) >= 0) row += " *";
-            d.setTextColor(fg, bg); d.setCursor(L + 2, y + 1); d.print(row);
+            d.setTextColor(fg, bg); d.setCursor(L + 2, y + 1); d.print(ui::fit(row, 160));
             if (!typed) {
-                String sig = String(scanRssi[i]);
-                d.setTextColor(chosen ? ui::BG : ui::DIM, bg);
-                d.setCursor(d.width() - 6 - d.textWidth(sig), y + 1); d.print(sig);
+                const uint16_t side = chosen ? ui::BG : ui::DIM;
+                ui::bars(d.width() - 6, y, scanRssi[i], side);
+                String tag = WiFi.status() == WL_CONNECTED && WiFi.SSID() == scanSsids[i] ? "joined" :
+                    netKind(scanSsids[i]) >= 0 ? "saved" : "";
+                d.setTextColor(side, bg); d.setCursor(d.width() - 22 - d.textWidth(tag), y + 1); d.print(tag);
             }
         }
         drawFooter("; . move  ENTER pick  H rescan  ` back", ui::DIM);
@@ -549,6 +566,9 @@ static void draw() {
             ui::strong(L, 62, "Y", ui::INK); ui::text(L + 14, 62, "home: no VPN needed");
             ui::strong(L, 78, "N", ui::INK); ui::text(L + 14, 78, "away: hotspot, hotel...");
             ui::text(L + 14, 88, "the away VPN can start", ui::DIM);
+            // There is one away slot: say so before it is overwritten.
+            if (!hotspotSsid.isEmpty() && hotspotSsid != nextSsid)
+                ui::text(L + 14, 100, ui::fit("replaces " + hotspotSsid, d.width() - L - 18), ui::BAD);
             drawFooter("Y / N   ` cancel", ui::DIM);
             return;
         }
@@ -1728,18 +1748,20 @@ static void watchdogProbeTask(void *) {
 // ============================================================================
 // Menu UI (Bruce-style lists: ;/. move, ENTER open, ` or DEL back)
 // ============================================================================
-enum class Screen { Main, Wifi, WifiStatus, NetDetail, Settings, Connections, Display, Security, About, Machines, Updates, Log };
+enum class Screen { Main, Wifi, WifiStatus, NetDetail, Settings, Connections, Display, Security, About, Machines, Updates, Log, WifiMore };
 static Screen screen = Screen::Main;
 // Phone required and not approved: everything but Wi-Fi settings is covered.
 static bool gateLockScreen() {
     return gateLocked() && terminalMode == TerminalMode::Off &&
-        screen != Screen::Wifi && screen != Screen::WifiStatus && screen != Screen::NetDetail && screen != Screen::Log;
+        screen != Screen::Wifi && screen != Screen::WifiStatus && screen != Screen::NetDetail && screen != Screen::Log &&
+        screen != Screen::WifiMore;
 }
 struct MenuItem {
     String label, value;
     std::function<void()> action;
+    int rssi = 0;   // draws signal bars when set
 };
-static int menuSelection[12] = {}, menuTop[12] = {};
+static int menuSelection[13] = {}, menuTop[13] = {};
 static int logScroll = 0;   // Log screen: lines scrolled up from the newest
 static bool fieldEditing = false, fieldNumeric = false;
 static String fieldKey, fieldLabel, fieldInput;
@@ -1803,7 +1825,8 @@ static const char *screenTitle(Screen s) {
     switch (s) {
     case Screen::Main: return APP_NAME;
     case Screen::Wifi: return "Wi-Fi";
-    case Screen::WifiStatus: return "Wi-Fi status";
+    case Screen::WifiStatus: return "Wi-Fi details";
+    case Screen::WifiMore: return "Wi-Fi advanced";
     case Screen::NetDetail: {
         static String title;
         title = detailNet.length() > 16 ? detailNet.substring(0, 15) + "~" : detailNet;
@@ -1822,7 +1845,8 @@ static const char *screenTitle(Screen s) {
 }
 static Screen parentOf(Screen s) {
     switch (s) {
-    case Screen::WifiStatus: case Screen::NetDetail: case Screen::Log: return Screen::Wifi;
+    case Screen::WifiStatus: case Screen::Log: return Screen::WifiMore;
+    case Screen::NetDetail: case Screen::WifiMore: return Screen::Wifi;
     case Screen::Updates: return Screen::Machines;
     case Screen::Wifi:
     case Screen::Connections: case Screen::Display: case Screen::Security: case Screen::About: return Screen::Settings;
@@ -2032,6 +2056,10 @@ static void updateAction() {
     status = updates.message;
 }
 
+static const char *netKindName(int kind) { return kind == 0 ? "Home" : kind == 1 ? "Travel" : "Hotspot"; }
+static void openNet(const String &name) {
+    detailNet = name; menuSelection[int(Screen::NetDetail)] = 0; screen = Screen::NetDetail;
+}
 static std::vector<MenuItem> buildMenu() {
     std::vector<MenuItem> m;
     const bool online = WiFi.status() == WL_CONNECTED;
@@ -2074,23 +2102,31 @@ static std::vector<MenuItem> buildMenu() {
         m.push_back({"Refresh list", "from " + helperName, [] { startHelperJob(HelperJob::List, nullptr); }});
         break;
     case Screen::Wifi:
-        m.push_back({"Status", online ? WiFi.SSID() : String("offline"), [] { screen = Screen::WifiStatus; }});
-        m.push_back({"Log", "what happened", [] { logScroll = 0; screen = Screen::Log; }});
+        // What you're on, how to join another, the other saved ones, then the rest.
+        if (online) {
+            String name = WiFi.SSID();
+            m.push_back({name, "connected", [name] {
+                if (netKind(name) >= 0) openNet(name); else screen = Screen::WifiStatus; }, WiFi.RSSI()});
+        } else m.push_back({"Not connected", "retry", [] { picker.request(); status = "Looking for saved networks..."; }});
+        m.push_back({"Join a network", "scan (H)", [] { startScan(); }});
         for (auto &n : savedNets()) {
-            bool current = online && WiFi.SSID() == n.name;
-            String value = current ? String("connected") : netOff(n.name) ? String("off") : String("on");
+            if (online && WiFi.SSID() == n.name) continue;
             String name = n.name;
-            m.push_back({name, value, [name] { detailNet = name; menuSelection[int(Screen::NetDetail)] = 0; screen = Screen::NetDetail; }});
+            m.push_back({name, String(netKindName(n.kind)) + (netOff(name) ? ", off" : ""), [name] { openNet(name); }});
         }
-        m.push_back({"Scan & join", "", [] { startScan(); }});
-        if (hotspotSsid.isEmpty()) m.push_back({"+ Add phone hotspot", "", [] {
+        m.push_back({"Advanced", "log, details", [] { menuSelection[int(Screen::WifiMore)] = 0; screen = Screen::WifiMore; }});
+        break;
+    case Screen::WifiMore:
+        m.push_back({"Log", "what happened", [] { logScroll = 0; screen = Screen::Log; }});
+        m.push_back({"Details", "IP, live signal", [] { screen = Screen::WifiStatus; }});
+        m.push_back({"Reconnect", "", [] { WiFi.disconnect(false, false); picker.request(); status = "Reconnecting..."; }});
+        if (hotspotSsid.isEmpty()) m.push_back({"Add hotspot", "phone", [] {
             startScan(); scanForHotspot = true; status = "Scanning for your hotspot (2.4 GHz)..."; }});
-        if (ssid.isEmpty()) m.push_back({"+ Add travel router", "", [] {
+        if (ssid.isEmpty()) m.push_back({"Add travel", "router", [] {
             startScan(); scanForTravel = true; status = "Scanning for your travel router (2.4 GHz)..."; }});
         m.push_back({"Home only", homeNetworkRequested ? "On" : "Off", [] {
             homeNetworkRequested = !homeNetworkRequested; picker.request();
             status = homeNetworkRequested ? "Only Home networks" : "All saved networks"; }});
-        m.push_back({"Reconnect", "", [] { WiFi.disconnect(false, false); picker.request(); status = "Reconnecting..."; }});
         break;
     case Screen::NetDetail: {
         const String name = detailNet;
@@ -2110,6 +2146,7 @@ static std::vector<MenuItem> buildMenu() {
             if (netOff(name)) { setNetOff(name, false); configureNetworks(); }
             homeNetworkRequested = false; picker.prefer(name); status = "Joining " + name + "...";
         }});
+        if (current) m.push_back({"Signal", net::signalWord(WiFi.RSSI()), [] { screen = Screen::WifiStatus; }, WiFi.RSSI()});
         m.push_back({"Auto-join", off ? "Off" : "On", [name, off] {
             setNetOff(name, !off); configureNetworks();
             Log.printf("wifi: '%s' auto-join %s\n", name.c_str(), off ? "on" : "off");
@@ -2244,7 +2281,7 @@ static std::vector<String> infoLines() {
             l.push_back("Type     " + String(atHome() ? "Home" : WiFi.SSID() == hotspotSsid ? "Hotspot" : "Travel"));
             l.push_back("Address  " + WiFi.localIP().toString());
             l.push_back("Gateway  " + WiFi.gatewayIP().toString());
-            l.push_back("Signal   " + String(WiFi.RSSI()) + " dBm");
+            l.push_back("Signal   " + String(WiFi.RSSI()) + " dBm, " + net::signalWord(WiFi.RSSI()));
             l.push_back("Channel  " + String(WiFi.channel()));
             l.push_back("AP       " + WiFi.BSSIDstr());
         }
@@ -2477,17 +2514,20 @@ static void drawMenu() {
         if (chosen) d.fillRect(2, y, d.width() - 4, rowH - 2, ui::INK);
         if (dense) { ui::body(); d.setTextColor(fg, bg); d.setCursor(8, y + 2); }
         else { ui::bold(); d.setTextColor(fg, bg); d.setCursor(8, y + 2); }
-        d.print(item.label);
-        if (!item.value.isEmpty()) {
-            ui::body(); d.setTextColor(chosen ? ui::BG : ui::DIM, bg);
-            String v = item.value.length() > 18 ? item.value.substring(0, 17) + "~" : item.value;
-            d.setCursor(d.width() - 8 - d.textWidth(v), y + (dense ? 2 : 7)); d.print(v);
-        }
+        const uint16_t side = chosen ? ui::BG : ui::DIM;
+        String v = item.value.length() > 18 ? item.value.substring(0, 17) + "~" : item.value;
+        const int right = d.width() - 8 - (item.rssi ? 16 : 0);
+        ui::body(); const int valueX = right - d.textWidth(v);
+        if (!dense) ui::bold();
+        d.setTextColor(fg, bg); d.setCursor(8, y + 2); d.print(ui::fit(item.label, valueX - 14));
+        ui::body();
+        if (item.rssi) ui::bars(d.width() - 8, y + 6, item.rssi, side);
+        if (!v.isEmpty()) { d.setTextColor(side, bg); d.setCursor(valueX, y + (dense ? 2 : 7)); d.print(v); }
     }
     ui::body();
     if (first > 0) d.fillTriangle(d.width() - 8, top + 1, d.width() - 12, top + 5, d.width() - 4, top + 5, ui::DIM);
     if (first + visible < int(items.size())) d.fillTriangle(d.width() - 8, bottom - 1, d.width() - 12, bottom - 5, d.width() - 4, bottom - 5, ui::DIM);
-    statusFooter("; up  . down  ENTER open  ` back");
+    statusFooter(screen == Screen::Wifi ? "; . move  ENTER open  H scan  ` back" : "; up  . down  ENTER open  ` back");
 }
 
 static void menuKeys(const Keyboard_Class::KeysState &keys) {
@@ -2798,7 +2838,7 @@ void loop() {
             selectedIndex = 0;
             scanState = ScanState::ShowList;
             status = foundCount < 0 ? "Wi-Fi scan failed; H retries" :
-                scanCount ? (scanForHotspot ? "Choose your phone hotspot" : scanForTravel ? "Choose your travel router" : "ENTER joins; * = saved") : "No Wi-Fi networks found";
+                scanCount ? (scanForHotspot ? "Choose your phone hotspot" : scanForTravel ? "Choose your travel router" : "ENTER joins") : "No Wi-Fi networks found";
             draw();
             picker.request();
         }
@@ -2842,7 +2882,7 @@ void loop() {
     }
     if (connected != wasConnected) { wasConnected = connected; draw(); }
     static uint32_t logDraw = 0;   // the Log screen updates itself
-    if (screen == Screen::Log && !busy && terminalMode == TerminalMode::Off && millis() - logDraw > 1000) { logDraw = millis(); draw(); }
+    if ((screen == Screen::Log || screen == Screen::WifiStatus) && scanState == ScanState::None && !busy && terminalMode == TerminalMode::Off && millis() - logDraw > 1000) { logDraw = millis(); draw(); }
     if (confirming && millis() - confirmAt > 10000) { confirming = connectAfterWake = false; status = ""; draw(); }
     if (ready && !busy && keyEvent) {
         auto &keys = M5Cardputer.Keyboard.keysState();

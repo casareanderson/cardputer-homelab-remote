@@ -1,5 +1,24 @@
 # Changelog
 
+## LabLink 2026.12.18 (not released yet)
+
+Test builds show version 2026.12.17.1. Not tested on a Cardputer yet.
+
+### Passkey gate on weak Wi-Fi
+- Wi-Fi power saving is off while LabLink talks to the gate.
+- If the first connection drops or times out before the approval request is
+  sent, LabLink tries once more.
+- A timeout now says "Weak Wi-Fi: move closer, try again" or "Gate timed out;
+  try again". "Gate TLS check failed" is kept for real TLS and certificate
+  errors, which are never retried. The certificate is still checked every time.
+
+### Wi-Fi menu
+- The network you're on comes first, with signal bars, then **Join a network**
+  and your other saved networks marked Home, Travel or Hotspot.
+- Log, details, Reconnect and Home only moved to **Advanced**.
+- The scan list shows signal bars and "saved" or "joined" instead of dBm and `*`.
+- Saving a new away network now warns when it would replace the saved hotspot.
+
 ## LabLink 2026.12.17
 
 ### Away VPN in the normal release

@@ -128,17 +128,20 @@ Wi-Fi is under Settings.
 
 ## Wi-Fi
 
-Settings > Wi-Fi lists the saved networks. Each one has its own page:
+Settings > Wi-Fi shows the network you're on with its signal, then **Join a
+network**, your other saved networks and **Advanced** (log, details, reconnect,
+add a hotspot or travel router, Home only). Each saved network has its own page:
 
 - **Connect now** (or **Turn off** while connected);
 - **Auto-join** on/off;
 - **Password** to change it;
 - **Forget**.
 
-**Scan & join** works like a phone. ENTER joins the exact access point in the
+**Join a network** (or `H`) works like a phone. ENTER joins the exact access point in the
 list straight away, without a second scan, so a phone hotspot that stops
 advertising can still be joined. A new network asks **"Home network? Y/N"**.
-No means away, so the away VPN can start on it. Failed joins say why on screen
+No means away, so the away VPN can start on it. There is one away slot: if it
+is already used, the screen names the network that would be replaced. Failed joins say why on screen
 ("wrong password?", "not found"). The password is shown while you type it.
 
 The picker scans without blocking, joins a specific access point, skips access

@@ -1,4 +1,5 @@
 #include "../src/wake/bridge_protocol.h"
+#include "../src/wake/net_quality.h"
 #include <cassert>
 int main() {
     uint8_t key[32];
@@ -22,4 +23,12 @@ int main() {
     assert(!wdcp::validCommand("S"));
     assert(!wdcp::parseKey(std::string(64, '0'), key));
     assert(!wdcp::parseKey(std::string(64, 'g'), key));
+    // Only a dropped or timed-out link may be retried, never a certificate error.
+    assert(net::linkFailure(-1) && net::linkFailure(-0x004C) && net::linkFailure(-0x0050));
+    assert(net::linkFailure(-0x6800) && net::linkFailure(-0x7280));
+    assert(!net::linkFailure(-0x2700));   // X509 certificate verify failed
+    assert(!net::linkFailure(-0x7780) && !net::linkFailure(-0x7A00));   // fatal alert, bad certificate
+    assert(!net::linkFailure(0) && !net::linkFailure(1));
+    assert(net::signalBars(-50) == 4 && net::signalBars(-65) == 3 && net::signalBars(-70) == 2 && net::signalBars(-78) == 1);
+    assert(std::string(net::signalWord(-78)) == "weak" && std::string(net::signalWord(-50)) == "strong");
 }

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 #pragma once
+#include "net_quality.h"
+#include "wifi_awake.h"
 
 // LabLink Gate client: passkey-approved, short-lived SSH certificates.
 //
@@ -133,18 +135,27 @@ struct Access {
     void clear() { wipe(keyPem); wipe(certs[0]); wipe(certs[1]); until = 0; hours = 0; }
 };
 
-// One HTTPS request; returns the status code, or -1 with err set.
+// http() result when the link failed before anything was sent: safe to retry.
+static constexpr int LINK_FAILED = -2;
+
+// One HTTPS request; returns the status code, or a negative value with err set.
 static int http(const Config &c, const char *method, const String &path, const String &body,
                 const String &bearer, String &response, String &err) {
     response = "";
+    WifiAwake awake;
     WiFiClientSecure tls;
-    tls.setHandshakeTimeout(15);
+    tls.setTimeout(10); tls.setHandshakeTimeout(15);
     IPAddress ip;
     int ok = ip.fromString(c.address) ? tls.connect(ip, c.port, c.host.c_str(), ROOTS, nullptr, nullptr)
                                       : (tls.setCACert(ROOTS), tls.connect(c.host.c_str(), c.port));
     if (!ok) {
         char buf[100] = ""; int e = tls.lastError(buf, sizeof(buf));
-        Log.printf("gate: TLS to %s:%u failed: %d %s\n", c.host.c_str(), c.port, e, buf);
+        const int rssi = WiFi.RSSI();
+        Log.printf("gate: TLS to %s:%u failed: %d %s (signal %d dBm)\n", c.host.c_str(), c.port, e, buf, rssi);
+        if (net::linkFailure(e)) {
+            err = net::signalBars(rssi) == 1 ? "Weak Wi-Fi: move closer, try again" : "Gate timed out; try again";
+            return LINK_FAILED;
+        }
         err = e ? "Gate TLS check failed" : "Gate unreachable"; return -1;
     }
     String req = String(method) + " " + path + " HTTP/1.1\r\nHost: " + c.host +
@@ -227,6 +238,10 @@ public:
         JsonArray p = req["profiles"].to<JsonArray>(); p.add("terminal"); p.add("wake");
         String body, reply, err; serializeJson(req, body);
         int code = http(c, "POST", "/v1/requests", body, "", reply, err);
+        if (code == LINK_FAILED) {   // no request was sent yet: one more try
+            Log.println("gate: retrying once");
+            code = http(c, "POST", "/v1/requests", body, "", reply, err);
+        }
         if (code != 201) {
             message = code < 0 ? err : code == 403 ? String("Revoked or not allowed") :
                       code == 429 ? String("Too many requests; wait") : errorText(reply, "Gate said " + String(code));
