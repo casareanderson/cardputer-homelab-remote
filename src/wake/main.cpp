@@ -71,7 +71,7 @@ static String terminalRoute = "auto", jumpUser = "cardputer-jump";
 // helper that sends the wake packet and relays the jump. Set in the config.
 static String serverName = "Server", helperName = "Helper";
 static constexpr const char *APP_NAME = "LabLink";
-static constexpr const char *APP_VERSION = "2026.12.18.1";
+static constexpr const char *APP_VERSION = "2026.12.18.2";
 static unsigned int terminalPort = 22;
 static uint8_t terminalFontSize = 1;
 static std::atomic<unsigned int> terminalDimensions{40u << 16 | 13u};
@@ -293,6 +293,9 @@ static std::vector<BoxStatus> boxes;       // RAM only
 static uint32_t boxesAt = 0;               // millis() when fetched
 // Uptime Kuma, from "monitors". RAM only.
 static std::vector<monitors::Entry> kuma, kumaAlerts;
+static std::vector<monitors::Box> kumaBoxes;
+static monitors::Entry kumaCheck;          // the check opened on the Check screen
+static monitors::Box kumaBox;              // and its box: copies, so a refresh can't swap them
 static uint32_t kumaAt = 0, kumaTried = 0; // millis() of the last good answer, and of the last try
 static constexpr uint32_t KUMA_REFRESH_MS = 60000;
 
@@ -1850,7 +1853,7 @@ static void watchdogProbeTask(void *) {
 // ============================================================================
 // Menu UI (Bruce-style lists: ;/. move, ENTER open, ` or DEL back)
 // ============================================================================
-enum class Screen { Main, Wifi, WifiStatus, NetDetail, Settings, Connections, Display, Security, About, Machines, Updates, Log, WifiMore, Monitors, Alerts };
+enum class Screen { Main, Wifi, WifiStatus, NetDetail, Settings, Connections, Display, Security, About, Machines, Updates, Log, WifiMore, Monitors, Alerts, Check };
 static Screen screen = Screen::Main;
 // Phone required and not approved: everything but Wi-Fi settings is covered.
 static bool gateLockScreen() {
@@ -1863,7 +1866,7 @@ struct MenuItem {
     std::function<void()> action;
     int rssi = 0;   // draws signal bars when set
 };
-static int menuSelection[15] = {}, menuTop[15] = {};
+static int menuSelection[16] = {}, menuTop[16] = {};
 static int logScroll = 0;   // Log screen: lines scrolled up from the newest
 static bool fieldEditing = false, fieldNumeric = false;
 static String fieldKey, fieldLabel, fieldInput;
@@ -1955,6 +1958,7 @@ static const char *screenTitle(Screen s) {
     case Screen::Updates: return "Updates";
     case Screen::Monitors: return "Monitors";
     case Screen::Alerts: return "Recent alerts";
+    case Screen::Check: return kumaCheck.label.c_str();
     }
     return APP_NAME;
 }
@@ -1963,7 +1967,7 @@ static Screen parentOf(Screen s) {
     case Screen::WifiStatus: case Screen::Log: return Screen::WifiMore;
     case Screen::NetDetail: case Screen::WifiMore: return Screen::Wifi;
     case Screen::Updates: return Screen::Machines;
-    case Screen::Alerts: return Screen::Monitors;
+    case Screen::Alerts: case Screen::Check: return Screen::Monitors;
     case Screen::Wifi:
     case Screen::Connections: case Screen::Display: case Screen::Security: case Screen::About: return Screen::Settings;
     default: return Screen::Main;
@@ -2219,13 +2223,24 @@ static std::vector<MenuItem> buildMenu() {
             const String age = monitors::age(k.minutes).c_str(), name = k.label.c_str();
             const String word = k.state == monitors::Down ? "DOWN " + age : k.state == monitors::Up ? String("up") :
                 k.state == monitors::Pending ? String("checking") : String("maintenance");
-            m.push_back({name, word, [name, word, age, up = k.state == monitors::Up] {
-                status = name + ": " + (up ? "up for " + age : word); }});
+            m.push_back({name, word, [k, name, word, age] {
+                const String detail = k.state == monitors::Up ? "up for " + age : word;
+                if (k.box < 0) { status = name + ": " + detail; return; }
+                kumaCheck = k; kumaBox = kumaBoxes[k.box];
+                menuSelection[int(Screen::Check)] = 0; screen = Screen::Check; status = detail;
+            }});
         }
         if (kumaAt) m.push_back({"Recent alerts", String(kumaAlerts.size()), [] {
             menuSelection[int(Screen::Alerts)] = 0; screen = Screen::Alerts; }});
         m.push_back({"Refresh", kumaAt ? String((millis() - kumaAt) / 60000) + " min ago" : String("ask Kuma"), [] { askKuma(); }});
         break;
+    case Screen::Check: {
+        const Target box{kumaBox.name.c_str(), kumaBox.label.c_str(), true};
+        if (kumaBox.reboot) m.push_back({"Reboot", box.label, [box] { startHelperJob(HelperJob::Reboot, &box); }});
+        if (kumaBox.wake) m.push_back({"Wake", box.label, [box] { startHelperJob(HelperJob::Wake, &box); }});
+        m.push_back({"Check again", "ask Kuma", [] { screen = Screen::Monitors; askKuma(); }});
+        break;
+    }
     case Screen::Alerts:
         for (auto &k : kumaAlerts) {
             const String name = k.label.c_str(), what = String(k.state == monitors::Down ? "DOWN " : "up ") + monitors::age(k.minutes).c_str() + " ago";
@@ -2958,10 +2973,10 @@ void loop() {
             } else if (result.accepted) status = "Status unreadable";
             helperListReply = "";
         } else if (helperJob == HelperJob::Monitors) {
-            std::vector<monitors::Entry> list, alerts;
-            if (result.accepted && monitors::parse(helperListReply.c_str(), list, alerts)) {
-                const bool beep = kumaAt && monitors::newlyDown(kuma, list);
-                kuma = list; kumaAlerts = alerts; kumaAt = millis(); status = kumaSummary();
+            monitors::Report report;
+            if (result.accepted && monitors::parse(helperListReply.c_str(), report)) {
+                const bool beep = kumaAt && monitors::newlyDown(kuma, report.list);
+                kuma = report.list; kumaAlerts = report.alerts; kumaBoxes = report.boxes; kumaAt = millis(); status = kumaSummary();
                 if (beep) { M5Cardputer.Speaker.tone(1760, 180); screenAsleep = false; M5Cardputer.Display.setBrightness(BRIGHTNESS[brightnessLevel]); }
             } else if (result.accepted) status = "Monitor list unreadable";
             helperListReply = "";

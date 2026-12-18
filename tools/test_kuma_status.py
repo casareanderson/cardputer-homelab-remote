@@ -43,8 +43,15 @@ class KumaStatusTests(unittest.TestCase):
         code, text = k.reply(self.out)
         lines = text.split("\n")
         self.assertEqual((code, lines[0], lines[-1], lines.count("END")), (0, "MONITORS 1", "END", 1))
-        self.assertEqual(lines[1:3], ["M 0 10 Vault ??END", "M 1 120 Web"])   # down first; paused and unchecked left out
-        self.assertIn("A 0 10 Vault ??END", lines)
+        self.assertEqual(lines[1:3], ["M 0 10 - Vault ??END", "M 1 120 - Web"])   # down first; paused and unchecked left out
+        self.assertIn("A 0 10 - Vault ??END", lines)
+
+    def test_checks_point_at_their_box(self):
+        k.export(self.db, self.out)
+        lines = k.reply(self.out, boxes=[("web-1", "Web box", True, False, ["Web"]), ("nas", "NAS", False, True, [])])[1].split("\n")
+        self.assertEqual(lines[1:3], ["T r- web-1 Web box", "T -w nas NAS"])
+        self.assertIn("M 1 120 0 Web", lines)
+        self.assertIn("M 0 10 - Vault ??END", lines)
 
     def test_old_or_broken_data_is_never_up(self):
         self.assertEqual(k.reply(self.out), (1, "KUMA_NOT_SET_UP"))
@@ -59,7 +66,8 @@ class KumaStatusTests(unittest.TestCase):
     def test_fits_the_device_buffer(self):
         now = int(time.time())
         self.out.write_text(json.dumps({"at": now, "newest": now, "monitors": [["x" * 24, 1, 0]] * 200, "alerts": [["y" * 24, 0, 0]] * 50}))
-        self.assertLess(len(k.reply(self.out)[1]), 4000)
+        boxes = [("n" * 32, "l" * 24, True, True, ["x" * 24])] * 30
+        self.assertLess(len(k.reply(self.out, boxes=boxes)[1]), 4000)
 
     def test_helper_command(self):
         k.export(self.db, self.out)

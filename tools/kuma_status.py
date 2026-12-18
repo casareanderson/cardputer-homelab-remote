@@ -23,6 +23,7 @@ from pathlib import Path
 STALE = 300          # seconds: an older export, or a silent Kuma, is an error
 MAX_MONITORS = 60
 MAX_ALERTS = 12
+MAX_BOXES = 16
 DOWN, UP, PENDING, MAINTENANCE = range(4)
 ORDER = {DOWN: 0, PENDING: 1, MAINTENANCE: 2, UP: 3}
 
@@ -50,8 +51,8 @@ def collect(db):
             change = con.execute("SELECT time FROM heartbeat WHERE monitor_id = ? AND important = 1 "
                                  "ORDER BY time DESC LIMIT 1", (ident,)).fetchone()
             newest = max(newest, epoch(last[1]))
-            monitors.append([label(name), int(last[0]), epoch(change[0] if change else last[1])])
-        alerts = [[label(name), int(status), epoch(when)] for name, status, when in con.execute(
+            monitors.append([str(name), int(last[0]), epoch(change[0] if change else last[1])])
+        alerts = [[str(name), int(status), epoch(when)] for name, status, when in con.execute(
             "SELECT m.name, h.status, h.time FROM heartbeat h JOIN monitor m ON m.id = h.monitor_id "
             "WHERE h.important = 1 AND h.status IN (0, 1) AND h.time > datetime('now', '-30 days') "
             "ORDER BY h.time DESC LIMIT ?", (MAX_ALERTS,))]
@@ -78,8 +79,14 @@ def export(db, out):
         raise
 
 
-def reply(path, now=None):
-    """Return (exit code, text) for the "monitors" command."""
+def reply(path, now=None, boxes=()):
+    """Return (exit code, text) for the "monitors" command.
+
+    boxes: (name, label, can_reboot, can_wake, [Kuma check names]) for each
+    machine this helper can act on. Each check then points at its box, so the
+    Cardputer can offer to reboot or wake it. The helper still decides: it
+    must check the name itself when "reboot NAME" or "wake NAME" arrives.
+    """
     now = time.time() if now is None else now
     try:
         with open(path, encoding="ascii") as stream:
@@ -92,12 +99,16 @@ def reply(path, now=None):
         def minutes(when):
             return min(99999, max(0, int((now - when) // 60)))
 
+        boxes = list(boxes)[:MAX_BOXES]
+        box_of = {check: str(i) for i, box in enumerate(boxes) for check in box[4]}
         lines = ["MONITORS 1"]
+        for name, text, can_reboot, can_wake, _ in boxes:
+            lines.append(f"T {'r' if can_reboot else '-'}{'w' if can_wake else '-'} {name} {label(text)}")
         monitors = sorted(data["monitors"], key=lambda m: (ORDER.get(m[1], 1), m[0].lower()))
         for name, state, since in monitors[:MAX_MONITORS]:
-            lines.append(f"M {state if state in ORDER else PENDING} {minutes(since)} {label(name)}")
+            lines.append(f"M {state if state in ORDER else PENDING} {minutes(since)} {box_of.get(name, '-')} {label(name)}")
         for name, state, when in data["alerts"][:MAX_ALERTS]:
-            lines.append(f"A {UP if state == UP else DOWN} {minutes(when)} {label(name)}")
+            lines.append(f"A {UP if state == UP else DOWN} {minutes(when)} - {label(name)}")
         return 0, "\n".join(lines + ["END"])
     except FileNotFoundError:
         return 1, "KUMA_NOT_SET_UP"

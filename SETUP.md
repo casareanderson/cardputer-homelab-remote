@@ -226,6 +226,12 @@ never reads it. A root timer copies only names, states and times to a small file
 If the export or Kuma itself stops for 5 minutes, LabLink says so instead of
 showing old results as "up".
 
+**Reboot or wake from a check.** The example helper only shows the checks. If
+your own helper also handles `reboot NAME` and `wake NAME`, pass its boxes to
+`kuma_status.reply(..., boxes=[...])`. Opening a check then offers **Reboot**
+(needs a `Y`) and **Wake** for its box. The helper must keep its own list of
+allowed names; never act on a name just because the Cardputer sent it.
+
 ## Firmware updates
 
 Release assets have deliberately different names:

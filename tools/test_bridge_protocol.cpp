@@ -6,15 +6,17 @@
 #include <cassert>
 int main() {
     {   // Uptime Kuma list: all or nothing
-        std::vector<monitors::Entry> list, alerts, before;
-        const std::string good = "MONITORS 1\nM 0 12 Vault\nM 1 99999 Web: photos\nA 0 12 Vault\nEND";
-        assert(monitors::parse(good, list, alerts) && list.size() == 2 && alerts.size() == 1);
-        assert(list[0].label == "Vault" && list[0].minutes == 12 && monitors::countDown(list) == 1);
-        assert(monitors::newlyDown(before, list) && !monitors::newlyDown(list, list));
-        for (size_t n = 0; n < good.size(); ++n) assert(!monitors::parse(good.substr(0, n), list, alerts) && list.empty());
-        for (const char *bad : {"M 4 1 x", "M 0 x y", "M 0 123456 y", "M 0  y", "M 0 1 ", "Z 0 1 y", "M 0 1 \x1b[2J", "",
-                                "M 0 1 1234567890123456789012345"})
-            assert(!monitors::parse(std::string("MONITORS 1\n") + bad + "\nEND", list, alerts));
+        monitors::Report r;
+        const std::string good = "MONITORS 1\nT r- docker Docker box\nT -w nas NAS\nM 0 12 0 Vault\nM 1 99999 - Web: photos\nA 0 12 - Vault\nEND";
+        assert(monitors::parse(good, r) && r.boxes.size() == 2 && r.list.size() == 2 && r.alerts.size() == 1);
+        assert(r.boxes[0].name == "docker" && r.boxes[0].label == "Docker box" && r.boxes[0].reboot && !r.boxes[0].wake);
+        assert(!r.boxes[1].reboot && r.boxes[1].wake);
+        assert(r.list[0].label == "Vault" && r.list[0].minutes == 12 && r.list[0].box == 0 && r.list[1].box == -1);
+        assert(monitors::countDown(r.list) == 1 && monitors::newlyDown({}, r.list) && !monitors::newlyDown(r.list, r.list));
+        for (size_t n = 0; n < good.size(); ++n) { monitors::Report cut; assert(!monitors::parse(good.substr(0, n), cut) && cut.list.empty()); }
+        for (const char *bad : {"M 4 1 - x", "M 0 x - y", "M 0 123456 - y", "M 0  - y", "M 0 1 - ", "M 0 1 -", "Z 0 1 - y", "M 0 1 - \x1b[2J", "",
+                                "M 0 1 - 1234567890123456789012345", "M 0 1 0 y", "M 0 1 -1 y", "T r- Docker x", "T r- a;b x", "T x- a x", "T r- a"})
+            assert(!monitors::parse(std::string("MONITORS 1\n") + bad + "\nEND", r));
         assert(monitors::age(59) == "59m" && monitors::age(60) == "1h" && monitors::age(2880) == "2d");
     }
     {   // certificate end dates
