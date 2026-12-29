@@ -10,9 +10,18 @@ The code is typed at a hidden prompt, never printed, logged or saved. Only
 decrypted to disk or screen. Same rules as the device: case, spaces and dashes
 are ignored, 0 reads as O and 1 as I. Needs: pip install cryptography
 """
-import getpass, hashlib, struct, sys
+import base64, getpass, hashlib, struct, sys
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
+
+def recovery_code_from_prf(prf: bytes) -> str:
+    """The recovery code a 32-byte WebAuthn PRF output produces: base32 of its
+    first 20 bytes, the same derivation the device uses. The phone's passkey
+    (with the gate's salt) reproduces the same 32 bytes, so a wiped device can
+    be restored with it instead of typing the code."""
+    if len(prf) != 32:
+        raise ValueError("a PRF output is 32 bytes")
+    return base64.b32encode(prf[:20]).decode().rstrip("=")
 
 def normalize(code: str) -> str:
     out = []

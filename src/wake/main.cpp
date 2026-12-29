@@ -39,7 +39,7 @@ static VaultMode vaultMode = VaultMode::Off;
 static String vaultInput, vaultNewPin, recoveryCode;
 static bool vaultFromSdPlaintext = false;   // remove wake.json/key from SD once sealed
 // In-session changes from Settings > Security (vault already unlocked).
-static bool changingPin = false, rotatingRecovery = false;
+static bool changingPin = false, rotatingRecovery = false, rotatingViaPasskey = false;
 static uint32_t lastActivity = 0;
 static bool recoveryProved = false;   // the recovery code was entered this session
 static bool sdImportWaiting = false;  // SD files found while the phone lock is on
@@ -514,6 +514,8 @@ static void draw() {
             uint8_t fails = vault.failures();
             if (fails) ui::text(L, y, String(int(CredentialVault::maxPinFailures - fails)) + " tries left before PIN is erased", ui::BAD);
             drawFooter("ENTER unlock   Fn+R recovery code", ui::DIM);
+        } else if (vaultMode == VaultMode::Import && !importV1) {
+            drawFooter("ENTER next   Fn+P passkey", ui::DIM);
         } else drawFooter(vaultFromSdPlaintext || changingPin || (rotatingRecovery && vaultMode == VaultMode::CheckPin) ? "ENTER next   Fn+Q cancel" : "ENTER next", ui::DIM);
         return;
     }
@@ -1158,6 +1160,54 @@ static bool beginFreshVault() {
     return true;
 }
 
+// While the gate runs its WebAuthn PRF ceremony (vault enrol or restore), show
+// the approval link as a QR code and the current status.
+static void prfScreen(const String &url, const String &msg) {
+    auto &d = M5Cardputer.Display;
+    d.fillScreen(ui::BG);
+    ui::strong(4, 4, "PASSKEY", ui::INK);
+    d.drawFastHLine(0, 15, d.width(), ui::LINE);
+    if (!url.isEmpty()) d.qrcode(url, 2, 22, 98);
+    ui::bold();
+    ui::text(108, 40, "Scan, then approve", ui::INK);
+    ui::text(108, 62, "with your passkey.", ui::INK);
+    ui::body();
+    ui::text(4, 124, ui::fit(msg, d.width() - 8), ui::DIM);
+}
+
+// Restore an SD backup (Import mode) with the phone's passkey instead of typing
+// the recovery code: the gate returns the 32-byte PRF secret, whose first 20
+// bytes are the recovery code. The device must be online and /gate.json on the
+// SD card (a wiped device has no gate address or Wi-Fi of its own).
+static void passkeyRestore() {
+    if (CredentialVault::isV1Blob(importVault)) { status = "This backup opens with a passphrase, not a passkey"; return; }
+    if (!sdAvailable || !SD.exists("/gate.json")) { status = "Passkey restore needs /gate.json on the SD"; return; }
+    gate::Config gc;
+    {
+        File file = SD.open("/gate.json");
+        JsonDocument g;
+        bool parsed = file && file.size() > 0 && file.size() <= 1024 && !deserializeJson(g, file);
+        if (file) file.close();
+        if (!parsed || !gc.load(g.as<JsonVariantConst>())) { status = "gate.json invalid"; return; }
+    }
+    if (WiFi.status() != WL_CONNECTED) { status = "Join Wi-Fi first (H), then retry"; return; }
+    status = "Asking the gate..."; draw();
+    uint8_t prf[gate::prfBytes];
+    String err;
+    bool ok = gate::prf(gc, prf, [](const String &url, const String &msg) { prfScreen(url, msg); }, err);
+    if (!ok) { status = String("Passkey restore: ") + err; draw(); return; }
+    String code = CredentialVault::prfRecoveryCode(prf);
+    mbedtls_platform_zeroize(prf, sizeof(prf));
+    status = "Unlocking..."; draw();
+    ok = vault.unlockImported(code, importVault, configDoc);
+    clearPassword(code);
+    if (!ok) { status = "Passkey didn't open this backup"; draw(); return; }
+    recoveryProved = true; unlockFailures = 0;
+    ready = loadConfig();
+    if (!ready) { configDoc.clear(); vault.lock(); status = "Restored; config invalid"; draw(); return; }
+    vaultMode = VaultMode::NewPin; status = "Choose a new PIN"; draw();
+}
+
 // Log whether libssh can parse each stored key (it cannot read every format).
 static void checkKeys() {
     for (int i = 0; i < 2; ++i) {
@@ -1186,7 +1236,7 @@ static void vaultKeys(const Keyboard_Class::KeysState &keys) {
              (rotatingRecovery && vaultMode == VaultMode::ShowRecovery))) {
             clearPassword(vaultInput); clearPassword(vaultNewPin); clearPassword(recoveryCode); vault.dropPending();
             status = rotatingRecovery ? "Recovery code unchanged" : "PIN unchanged";
-            changingPin = rotatingRecovery = false; vaultMode = VaultMode::Off; return;
+            changingPin = rotatingRecovery = rotatingViaPasskey = false; vaultMode = VaultMode::Off; return;
         }
         if (keys.fn && (c == 'q' || c == 'Q') && vaultFromSdPlaintext &&
             (vaultMode == VaultMode::ShowRecovery || vaultMode == VaultMode::NewPin || vaultMode == VaultMode::ConfirmPin)) {
@@ -1196,6 +1246,9 @@ static void vaultKeys(const Keyboard_Class::KeysState &keys) {
         }
         if (keys.fn && (c == 'r' || c == 'R') && vaultMode == VaultMode::Unlock) {
             clearPassword(vaultInput); vaultMode = VaultMode::Recovery; status = "Letters/digits; dashes optional"; return;
+        }
+        if (keys.fn && (c == 'p' || c == 'P') && vaultMode == VaultMode::Import) {
+            passkeyRestore(); return;
         }
         if (keys.fn) return;
     }
@@ -1219,7 +1272,7 @@ static void vaultKeys(const Keyboard_Class::KeysState &keys) {
             // The code has been seen and typed back: now store it.
             status = "Encrypting with a new key..."; draw();
             const auto result = vault.commitRecovery(configDoc);
-            rotatingRecovery = false; clearPassword(recoveryCode);
+            rotatingRecovery = rotatingViaPasskey = false; clearPassword(recoveryCode);
             if (result == CredentialVault::Commit::Failed) {
                 vaultMode = VaultMode::Off; status = "Not saved; the old code still works"; return;
             }
@@ -1238,10 +1291,25 @@ static void vaultKeys(const Keyboard_Class::KeysState &keys) {
         status = "Checking..."; draw();
         bool ok = vault.checkPin(vaultInput);
         if (ok && rotatingRecovery) {
-            ok = vault.prepareRecovery(vaultInput, recoveryCode);   // nothing is stored yet
+            if (rotatingViaPasskey) {
+                // The recovery code comes from the phone's passkey (PRF through
+                // the gate); fetch it, then prepare the rotation with that code.
+                uint8_t prf[gate::prfBytes]; String err;
+                bool got = gate::prf(gateConfig, prf, [](const String &url, const String &msg) { prfScreen(url, msg); }, err);
+                if (got) recoveryCode = CredentialVault::prfRecoveryCode(prf);
+                mbedtls_platform_zeroize(prf, sizeof(prf));
+                if (!got) {
+                    clearPassword(vaultInput);
+                    rotatingRecovery = rotatingViaPasskey = false; vaultMode = VaultMode::Off;
+                    status = String("Passkey recovery: ") + err; return;
+                }
+                ok = vault.prepareRecoveryWithCode(vaultInput, recoveryCode);
+            } else {
+                ok = vault.prepareRecovery(vaultInput, recoveryCode);   // nothing is stored yet
+            }
             clearPassword(vaultInput);
             if (ok) { vaultMode = VaultMode::ShowRecovery; status = ""; }
-            else { rotatingRecovery = false; vaultMode = VaultMode::Off; status = "Could not create code; old one kept"; }
+            else { rotatingRecovery = rotatingViaPasskey = false; vaultMode = VaultMode::Off; status = "Could not create code; old one kept"; }
             return;
         }
         clearPassword(vaultInput);
@@ -2401,6 +2469,10 @@ static std::vector<MenuItem> buildMenu() {
                 changingPin = true; clearPassword(vaultInput); vaultMode = VaultMode::CheckPin; status = ""; }});
             m.push_back({"New recovery code", "", [] {
                 rotatingRecovery = true; clearPassword(vaultInput); vaultMode = VaultMode::CheckPin; status = ""; }});
+            m.push_back({"Passkey recovery", "", [] {
+                if (!gateConfig.configured) { status = "Set up the gate first"; return; }
+                rotatingRecovery = rotatingViaPasskey = true;
+                clearPassword(vaultInput); vaultMode = VaultMode::CheckPin; status = ""; }});
             if (gateConfig.configured) {
                 m.push_back({"Passkey access", gateAccess.left(), [] {
                     if (gateAccess.active()) { gateAccess.clear(); status = "Passkey access ended"; return; }

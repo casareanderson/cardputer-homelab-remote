@@ -4,10 +4,15 @@ The handheld vault (LabLink 2026.12.09) encrypts the configuration and keys with
 a random 256-bit data key (AES-256-GCM, fresh nonce on every write). The data
 key is stored twice, each copy wrapped with AES-GCM: once under a key derived
 from an 8-12 digit PIN (PBKDF2-SHA256) and once under a key derived from a
-random 160-bit recovery code that is shown once as a QR code. Neither the PIN
+160-bit recovery code that is shown once as a QR code. Neither the PIN
 nor the recovery code is stored or hard-coded. After 10 wrong PINs the PIN slot
 is erased and only the recovery code opens the vault; the attempt counter is
 written before each try, so cutting power does not reset it.
+
+With the passkey gate, the recovery code can instead be derived from the gate's
+WebAuthn PRF output (the first 20 of its 32 bytes), so a wiped device can be
+restored through the gate without the code being typed. The secret stays
+160 bits and is still only reproducible by the phone's passkey.
 
 ## Passkey gate (optional, LabLink 2026.12.10.1)
 

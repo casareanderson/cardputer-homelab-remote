@@ -43,6 +43,7 @@ public:
     static constexpr uint32_t v1Iterations = 120000, pinIterations = 120000, recoveryIterations = 10000;
     static constexpr uint8_t maxPinFailures = 10;
     static constexpr size_t recoveryBytes = 20;  // 32 base32 characters
+    static constexpr size_t prfBytes = 32;       // WebAuthn PRF output (256 bits)
     bool unlocked = false;
 
     ~CredentialVault() { lock(); }
@@ -134,6 +135,13 @@ public:
     }
 
     // ---- creating / converting -----------------------------------------
+    // The recovery code for a 32-byte WebAuthn PRF output: the first 20 bytes,
+    // base32-encoded (the same 32-character code a random recovery code uses).
+    // The phone's passkey reproduces the same 32 bytes through the gate, so a
+    // wiped device can be restored from the gate without typing the code.
+    static String prfRecoveryCode(const uint8_t prf[prfBytes]) {
+        return base32(prf, recoveryBytes);
+    }
     // For a new vault, a v1 conversion or a v1 import: make a fresh data key
     // and recovery code. Returns the code for display; nothing is written yet.
     bool prepareFresh(String &recoveryCode) {
@@ -143,6 +151,16 @@ public:
         recoveryCode = base32(code, sizeof(code));
         mbedtls_platform_zeroize(code, sizeof(code));
         bool ok = wrap(recoveryCode, "CPV2REC_", recoveryIterations, key, recSlot);
+        hasRecSlot = ok; unlocked = ok; pinCommitted = false;
+        if (!ok) lock();
+        return ok;
+    }
+    // Same, but with a recovery code derived from the gate's PRF output
+    // (see prfRecoveryCode) instead of a random one.
+    bool prepareFreshWithCode(const String &recoveryCode) {
+        esp_fill_random(key, sizeof(key));
+        bool ok = recoveryCode.length() >= 8 && recoveryCode.length() <= 128 &&
+            wrap(recoveryCode, "CPV2REC_", recoveryIterations, key, recSlot);
         hasRecSlot = ok; unlocked = ok; pinCommitted = false;
         if (!ok) lock();
         return ok;
@@ -179,16 +197,24 @@ public:
     // prepareRecovery() works in RAM only and returns the code to show;
     // commitRecovery() stores it once the owner has confirmed the code.
     bool prepareRecovery(const String &pin, String &code) {
-        dropPending();
-        if (!unlocked || !checkPin(pin)) return false;
         uint8_t raw[recoveryBytes];
         esp_fill_random(raw, sizeof(raw));
         code = base32(raw, sizeof(raw));
         mbedtls_platform_zeroize(raw, sizeof(raw));
+        bool ok = prepareRecoveryWithCode(pin, code);
+        if (!ok) code = "";
+        return ok;
+    }
+    // Same, but with a recovery code derived from the gate's PRF output
+    // (see prfRecoveryCode) instead of a random one.
+    bool prepareRecoveryWithCode(const String &pin, const String &code) {
+        dropPending();
+        if (!unlocked || !checkPin(pin)) return false;
+        if (code.length() < 8 || code.length() > 128) return false;
         esp_fill_random(pendingKey, sizeof(pendingKey));
         hasPending = wrap(code, "CPV2REC_", recoveryIterations, pendingKey, pending) &&
             wrap(pin, "CPV2PIN_", pinIterations, pendingKey, pending + slotSize);
-        if (!hasPending) { dropPending(); code = ""; }
+        if (!hasPending) dropPending();
         return hasPending;
     }
     void dropPending() {

@@ -38,7 +38,8 @@ What changed in each release is in [CHANGELOG.md](CHANGELOG.md).
   a jump route through a helper, and a WireGuard VPN that starts by itself away
   from home once you add a profile.
 - **Encrypted SD backups.** `K` writes `wake.vault` to the SD card; a wiped or
-  replacement device restores from it with the recovery code.
+  replacement device restores from it with the recovery code, or with your
+  phone's passkey through the gate.
 - **Monitors.** See what Uptime Kuma says is up or down, and the recent alerts,
   over the same phone-approved login. No Kuma password on the device.
 - **Agent Chat.** One button opens the AI tools on your server (Ollama,
@@ -206,6 +207,11 @@ set `AGENT_CHAT_ONLY` (for example `"ollama"`). Setup:
   to the SD card. It is encrypted, and only the **recovery code** opens it.
 - **Restore**: on a blank or wiped Cardputer, put `wake.vault` on the card and
   start LabLink; it asks for the recovery code, then a new PIN.
+- **Restore with your phone's passkey** instead of the code, if you set up the
+  passkey gate: enrol **Passkey recovery** in Settings → Security, then on a
+  wiped device put `wake.vault` and `gate.json` on the card, join a network and
+  press **Fn+P** on the recovery-code screen. The gate returns your passkey's
+  PRF secret, and the first 20 of its 32 bytes are the recovery code.
 - **Check a backup on your computer** before you need it. The code is read at a
   hidden prompt and never printed or stored:
   ```sh
