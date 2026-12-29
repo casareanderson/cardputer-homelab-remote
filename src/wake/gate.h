@@ -24,7 +24,9 @@
 #include <ArduinoJson.h>
 #include <mbedtls/sha256.h>
 #include <mbedtls/base64.h>
+#include <mbedtls/platform_util.h>
 #include <libssh/libssh.h>
+#include <functional>
 #include "bip39_words.h"
 
 namespace gate {
@@ -215,6 +217,63 @@ static String errorText(const String &body, const String &fallback) {
         return e;
     }
     return fallback;
+}
+
+static constexpr size_t prfBytes = 32;   // WebAuthn PRF output: the vault secret
+
+// Fetch the 32-byte WebAuthn PRF secret from the gate (its "vault enrol/restore"
+// call). Blocks while the owner approves on the phone; `show` is called to draw
+// the approval link and a status line as the request progresses. On success it
+// fills out[prfBytes] and returns true. `show` may be null.
+static bool prf(const Config &c, uint8_t out[prfBytes],
+                const std::function<void(const String &url, const String &msg)> &show, String &err) {
+    err = "";
+    if (!c.configured) { err = "Gate not set up"; return false; }
+    JsonDocument req;
+    req["device_id"] = c.deviceId; req["device_name"] = c.deviceName;
+    String body, reply; serializeJson(req, body);
+    int code = http(c, "POST", "/v1/prf", body, "", reply, err);
+    if (code == LINK_FAILED) code = http(c, "POST", "/v1/prf", body, "", reply, err);
+    if (code != 201) {
+        err = code < 0 ? err : code == 403 ? String("Revoked or not allowed") :
+              code == 429 ? String("Too many requests; wait") : errorText(reply, "Gate said " + String(code));
+        return false;
+    }
+    JsonDocument doc;
+    if (deserializeJson(doc, reply)) { err = "Gate reply unreadable"; return false; }
+    String requestId = doc["request_id"] | "", secret = doc["secret"] | "";
+    String url = doc["approve_url"] | "";
+    int ttl = doc["expires_in"] | 300;
+    if (requestId.isEmpty() || secret.isEmpty() || !url.startsWith("https://" + c.host)) {
+        err = "Gate reply incomplete"; return false;
+    }
+    for (char ch : requestId) if (!isalnum((unsigned char)ch) && ch != '-' && ch != '_') { err = "Gate reply invalid"; return false; }
+    uint32_t expiresAt = millis() + ttl * 1000UL;
+    if (show) show(url, "Approve on your phone");
+    while (static_cast<int32_t>(expiresAt - millis()) > 0) {
+        delay(2500);
+        String r2, e2;
+        int code2 = http(c, "GET", "/v1/prf/" + requestId, "", secret, r2, e2);
+        if (code2 < 0 || code2 >= 500) { if (show) show(url, "Gate trouble; retrying"); continue; }
+        if (code2 == 429) { if (show) show(url, "Gate busy; waiting"); delay(60000); continue; }
+        if (code2 == 403) { wipe(secret); err = "Revoked or not allowed"; return false; }
+        if (code2 == 404 || code2 == 409) { wipe(secret); err = "Request gone; try again"; return false; }
+        JsonDocument d2;
+        if (code2 != 200 || deserializeJson(d2, r2)) { if (show) show(url, "Gate reply unreadable"); continue; }
+        String st = d2["state"] | "";
+        if (st == "denied") { wipe(secret); err = "Denied on the phone"; return false; }
+        if (st != "approved") continue;
+        String b64 = d2["prf"] | "";
+        uint8_t raw[64]; size_t n = 0;
+        bool ok = mbedtls_base64_decode(raw, sizeof(raw), &n, (const uint8_t *)b64.c_str(), b64.length()) == 0 && n == prfBytes;
+        if (ok) memcpy(out, raw, prfBytes);
+        mbedtls_platform_zeroize(raw, sizeof(raw));
+        wipe(secret);
+        if (!ok) { err = "Gate secret invalid"; return false; }
+        return true;
+    }
+    wipe(secret);
+    err = "Request expired"; return false;
 }
 
 enum class State { Idle, Pending, Approved, Denied, Expired, Failed };

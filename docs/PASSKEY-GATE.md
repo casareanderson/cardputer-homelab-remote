@@ -24,6 +24,27 @@ service that provides the API below works too.
    are limited to the source addresses you set on the gate.
 7. Wake and SSH log in with key + certificate. Lock or reboot wipes both.
 
+## Restore with your passkey
+
+The gate can also reproduce the vault's recovery secret from your passkey, so a
+wiped Cardputer can be restored without typing the recovery code. This uses the
+WebAuthn PRF extension: the gate makes one WebAuthn call of its own (register a
+passkey at its `/setup`), and the passkey's PRF output is the recovery secret.
+
+- The device derives the 32-character recovery code from the first 20 bytes of
+  the 32-byte PRF output, so the code you type and the passkey restore path open
+  the same vault.
+- **Enrol**: Settings → Security → **Passkey recovery** asks for your PIN, then
+  the gate's PRF; the recovery code it shows is derived from your passkey.
+- **Restore**: on a wiped device with `wake.vault` on the SD card, put
+  `gate.json` on the card too, join a network, and press **Fn+P** on the
+  recovery-code screen. The gate runs the PRF ceremony on your phone, and the
+  returned secret opens the backup.
+
+Keep the gate reachable when you restore: a wiped device has no gate address or
+Wi-Fi of its own, so it needs `/gate.json` and a joined network on the card
+first. The typed recovery code still works everywhere.
+
 ## What you need
 - A gate service on your LAN (HTTPS with a public CA certificate, for example
   Let's Encrypt by DNS-01, not exposed to the internet). The API LabLink uses

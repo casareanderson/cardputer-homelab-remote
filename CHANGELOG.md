@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Restore a wiped device with your phone's passkey.** With the passkey gate,
+  Settings → Security → **Passkey recovery** derives the recovery code from the
+  gate's WebAuthn PRF output (the first 20 of its 32 bytes). On a wiped device
+  with `wake.vault` and `gate.json` on the SD card, **Fn+P** on the
+  recovery-code screen asks the gate for the PRF secret and opens the backup, so
+  the recovery code never has to be typed. The device must be online and able to
+  reach the gate; the typed recovery code still works everywhere.
+
 ## LabLink 2026.12.18.3
 
 The fix is not tested on a Cardputer yet.

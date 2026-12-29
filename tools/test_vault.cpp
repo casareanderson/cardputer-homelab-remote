@@ -104,5 +104,27 @@ int main() {
         assert(!opensCode(result == CredentialVault::Commit::Failed ? code : oldCode)); Flash::data() = now;
         assert(opensPin() && !Flash::data().count("next"));
     }
+    {   // passkey (PRF) recovery: a code derived from the 32-byte PRF output
+        Flash::data().clear(); Flash::left() = -1;
+        uint8_t prf[32];
+        for (int i = 0; i < 32; ++i) prf[i] = uint8_t(i * 7 + 1);
+        const String code = CredentialVault::prfRecoveryCode(prf);
+        assert(code.length() == 32);
+        CredentialVault v; JsonDocument d;
+        d.clear(); d["wifi_ssid"] = "home"; d["n"] = 7;
+        assert(v.prepareFreshWithCode(code) && v.setPin(PIN, d));
+        assert(opensCode(code));
+        assert(!opensCode("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+        assert(backupOpens(backup(), code));   // a wiped device restores from the backup
+        // rotate to another passkey-derived code: the old code stops working
+        CredentialVault w; JsonDocument wd;
+        assert(w.unlockPin(PIN, wd) == Result::Ok);
+        uint8_t prf2[32];
+        for (int i = 0; i < 32; ++i) prf2[i] = uint8_t(i * 5 + 3);
+        const String code2 = CredentialVault::prfRecoveryCode(prf2);
+        assert(code2 != code && w.prepareRecoveryWithCode(PIN, code2));
+        assert(w.commitRecovery(wd) == CredentialVault::Commit::Done);
+        assert(opensCode(code2) && !opensCode(code) && opensPin());
+    }
     printf("vault: ok, %d power-cut points\n", cuts);
 }
